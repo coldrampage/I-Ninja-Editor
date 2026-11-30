@@ -1,5 +1,5 @@
 
-import { SI_OPS, SI_CAT, fixups } from './vol-core.js?v=step146-strat-appearance-preview';
+import { SI_OPS, SI_CAT, fixups } from './vol-core.js?v=step216-bundle-textures-1024';
 
 // ---- strat assembler + relinker (port of ininja_asm.py / ininja_relink.py). Pure, no DOM.
 // Opcode and relocation dependencies are explicit module imports.

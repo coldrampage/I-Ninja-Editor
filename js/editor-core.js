@@ -1,9 +1,9 @@
 import {
   analyseStrats, SiAn, fixups, parseTga, parseVol, parseMaterialResources,
   siCstr, siDisasm, siPrint, siWad, siClass
-} from './vol-core.js?v=step146-strat-appearance-preview';
-import {parseIninjaModelBundle, parseIninjaModelTextures, base64ToBytes} from './custom-models.js?v=step146-strat-appearance-preview';
-import {staticModelTemplateA, staticModelTemplateB, collisionModelTemplateA, collisionModelTemplateB, renderTemplateA, renderTemplateB, customModelTemplateLayout} from './custom-model-templates.js?v=step146-strat-appearance-preview';
+} from './vol-core.js?v=step216-bundle-textures-1024';
+import {parseIninjaModelBundle, parseIninjaModelTextures, base64ToBytes} from './custom-models.js?v=step216-bundle-textures-1024';
+import {staticModelTemplateA, staticModelTemplateB, collisionModelTemplateA, collisionModelTemplateB, renderTemplateA, renderTemplateB, customModelTemplateLayout} from './custom-model-templates.js?v=step216-bundle-textures-1024';
 
 // ---- editor core (pure, no DOM). Its dependencies are explicit module imports.
 const EC=(()=>{
@@ -31,7 +31,7 @@ function packWad(hdr,A,B){let ca=deflate(A),cb=deflate(B);if(ca.length===A.lengt
 // quaternion model (verified on all instances of 10-00): q = Ry(180deg+yaw) * Rx(pitch) * Rz(roll); euler in 4096/turn at +1c,+20,+24
 const qmul=(a,b)=>[a[3]*b[0]+a[0]*b[3]+a[1]*b[2]-a[2]*b[1],a[3]*b[1]-a[0]*b[2]+a[1]*b[3]+a[2]*b[0],a[3]*b[2]+a[0]*b[1]-a[1]*b[0]+a[2]*b[3],a[3]*b[3]-a[0]*b[0]-a[1]*b[1]-a[2]*b[2]];
 const qy=a=>[0,Math.sin(a/2),0,Math.cos(a/2)],qx=a=>[Math.sin(a/2),0,0,Math.cos(a/2)],qz=a=>[0,0,Math.sin(a/2),Math.cos(a/2)];
-const TURN=4096,CLS=0x2c,INS=0x3c;
+const TURN=4096,CLS=0x2c,INS=0x3c,MAX_KD_TREE_NODES=16384;
 // ---- patch one strat wad. ops={mods:{idx:{d:[x,y,z],dy:4096-units,regs:{k:u32}}},adds:[{from:{w,i},p:[x,y,z],dy,regs}]}
 // srcWad(name)->{A,B} gives other wads of the same volume (prefabs may come from another level)
 function patchLcs0(A0,B0,ops,wadName,srcWad,env){
@@ -1968,7 +1968,7 @@ function buildMeshCollisionShape(mesh,{scale=1,topTagMode='slidey',sideTagMode='
  let recordCursor=0;for(const leaf of orderedLeaves){leaf.firstRecord=recordCursor;leaf.recordCount=5*leaf.triangles.length-1;recordCursor+=leaf.recordCount;}
  if(recordCursor!==records.length)throw'mesh KD record stream accounting failed';
  if(records.some((r,i)=>i>=0&&!r.position.every(Number.isFinite)))throw'mesh KD record stream contains a non-finite position';
- if(nodes.length>4096)throw'mesh KD tree exceeds the tested 4096-node limit';
+ if(nodes.length>MAX_KD_TREE_NODES)throw'mesh KD tree exceeds the supported '+MAX_KD_TREE_NODES+'-node limit';
  for(const leaf of orderedLeaves)if(leaf.recordCount>255||leaf.firstRecord>0xffffff)throw'mesh KD leaf record range cannot be encoded';
  const centre=min.map((v,k)=>(v+max[k])*0.5);let radius=0;
  for(const p of points)radius=Math.max(radius,norm(sub(p,centre)));
@@ -2012,7 +2012,7 @@ function parseCollisionMesh(A,B,collOffset){
  if(!(A instanceof Uint8Array)||!Number.isInteger(collOffset)||collOffset<0||collOffset+0x30>A.length)return fail('CollMesh header is outside the LCS data');
  const imp=fixups(B),d=new DataView(A.buffer,A.byteOffset,A.byteLength),U=o=>d.getUint32(o,true),F=o=>d.getFloat32(o,true);
  const nodePtr=U(collOffset),nodeCount=U(collOffset+4),vertexPtr=U(collOffset+0x20),vertexCount=U(collOffset+0x24);
- if(!nodePtr||nodeCount<1||nodeCount>4096||nodePtr+nodeCount*8>A.length)return fail('KD-node pointer/count is invalid');
+ if(!nodePtr||nodeCount<1||nodeCount>MAX_KD_TREE_NODES||nodePtr+nodeCount*8>A.length)return fail('KD-node pointer/count is invalid');
  if(!vertexPtr||vertexCount<3||vertexCount>1000000||vertexPtr+vertexCount*16>A.length)return fail('vertex-record pointer/count is invalid');
  const relocations={nodePointer:imp.rel.has(collOffset),vertexPointer:imp.rel.has(collOffset+0x20)};
  const nodes=[];for(let i=0;i<nodeCount;i++){const o=nodePtr+i*8;nodes.push({index:i,word0:U(o),word1:U(o+4),hex0:'0x'+U(o).toString(16).padStart(8,'0'),hex1:'0x'+U(o+4).toString(16).padStart(8,'0')})}
@@ -2146,10 +2146,9 @@ function parseCollisionMesh(A,B,collOffset){
   relocations,headerWords:Array.from({length:12},(_,i)=>U(collOffset+i*4))};
 }
 
-// object meshes (type 0x24: 32-byte vertices pos/normal/uv + one stitched triangle strip). A mesh is split into its parts (0x21/0x22): every part owns a slice of the
-// strip (index range) and its own material. Part table (verified on every mesh of 10.vol and 20.vol): the 4th (count,pointer) pair of the part points at
-// [5, vertexCount, indexCount, ptr, 0,0,0,0, verticesRemainingAfter, indicesRemainingAfter]; parts tile the vertex and index buffers exactly (index slice = indexCount+2 incl. stitch).
-function parseModels(A,B){const imp=fixups(B),meshes=imp[0x80000024];if(!meshes||!meshes.length)return[];
+// Native object parts use two layouts: import 0x24 meshes contain 32-byte position/normal/UV vertices; import 0x23 is a shared 24-byte position/BGRA/UV vertex buffer.
+// Import 0x21/0x22 part records link to either buffer and store a range table at +0x38. For the validated retail layouts the draw strip is indexCount+2 entries, including its two stitch indices.
+function parseModels(A,B){const imp=fixups(B),meshes=imp[0x80000024]||[],vertexBuffers=imp[0x80000023]||[];if(!meshes.length&&!vertexBuffers.length)return[];
  const d=new DataView(A.buffer,A.byteOffset,A.length),U=o=>d.getUint32(o,true),F=o=>d.getFloat32(o,true),rd=o=>(o>=0&&o+4<=A.length)?U(o):0;
  const tex=new Set(imp[0x80000001]||[]),materialResources=parseMaterialResources(A,B),materialByOffset=new Map(materialResources.map(x=>[x.offset,x]));
  const res=(t,k=0)=>{if(tex.has(t))return t;if(k>4)return 0;const r=materialByOffset.get(t);if(!r||!r.valid)return 0;
@@ -2170,6 +2169,48 @@ function parseModels(A,B){const imp=fixups(B),meshes=imp[0x80000024];if(!meshes|
   const info=ps.map(p=>{const a=U(p+0x20+24),cnt=U(p+0x1c+24);if(cnt<1||a<=0||a+40>A.length)return null;const vc=U(a+4),ic=U(a+8),rv=U(a+32),ri=U(a+36),is=ri;/* rv/ri are counted from the START (verified against a D3D draw capture: MinVertexIndex==rv, StartIndex==ri) */if(ri+ic+2>ni||rv+vc>nv)return null;return{p,vc,vs:rv,is,ic}});
   if(!ps.length||info.some(x=>!x)){const s=slice(0,ni),p0=ps[0]||0,mt=p0?texOf(p0):null;out.push({off:m,poff:p0,pk:0,np:Math.max(ps.length,1),name:p0?inlineName(p0):'',nv:s.used.size,pos,nrm,uv,idx:s.idx,tex:mt&&mt.tex||null,texOffset:mt&&mt.texOffset||0,materialOffset:mt&&mt.materialOffset||0,material:mt&&mt.material||null,bb:bbox(s.used)});continue}
   info.forEach((x,k)=>{const s=slice(x.is,x.is+x.ic+2),mt=texOf(x.p);out.push({off:m,poff:x.p,pk:k,np:info.length,name:inlineName(x.p),nv:s.used.size,pos,nrm,uv,idx:s.idx,tex:mt.tex,texOffset:mt.texOffset,materialOffset:mt.materialOffset,material:mt.material,bb:bbox(s.used)})})}
+ // STRAT object parts can also draw directly from import 0x23 vertex buffers.
+ // Unlike the 0x24 mesh resources above, these vertices are 24 bytes each
+ // (xyz, packed BGRA colour, uv); each 0x21/0x22 part points at the shared VB
+ // and its range table at +0x38 supplies vertexCount/indexCount/startVertex/
+ // startIndex. The ranges are independent draw strips, not a model-wide mesh.
+ // Keep the extraction range-checked: a malformed or unrelated part is left
+ // out rather than creating geometry from arbitrary offsets.
+ for(const vb of vertexBuffers){
+  const nv=U(vb+12),vp=U(vb+16),ni=U(vb+20),ip=U(vb+24);
+  if(!nv||!ni||vp+nv*24>A.length||ip+ni*2>A.length)continue;
+  const owned=parts.filter(p=>U(p+12)===vb);
+  owned.forEach((p,pk)=>{
+   const count=U(p+0x34),a=U(p+0x38);
+   if(count!==1||!a||a+40>A.length)return;
+   const vc=U(a+4),ic=U(a+8),partDescriptor=U(a+12),rv=U(a+32),ri=U(a+36);
+   if(!vc||!ic||rv+vc>nv||ri+ic+2>ni)return;
+   const first=ri,limit=ri+ic+2,strip=new Uint16Array(ic+2);
+   for(let j=0;j<ic+2;j++){
+    const ix=d.getUint16(ip+2*(first+j),true);
+    if(ix<rv||ix>=rv+vc)return;
+    strip[j]=ix-rv;
+   }
+   const idx=[];
+   for(let j=0;j<ic;j++){
+    const a0=strip[j],b0=strip[j+1],c0=strip[j+2];
+    if(a0===b0||b0===c0||a0===c0)continue;
+    if(j&1)idx.push(b0,a0,c0);else idx.push(a0,b0,c0);
+   }
+   if(!idx.length)return;
+   const pos=new Float32Array(vc*3),uv=new Float32Array(vc*2),color=new Uint8Array(vc*4);
+   const mn=[Infinity,Infinity,Infinity],mx=[-Infinity,-Infinity,-Infinity];
+   for(let i=0;i<vc;i++){
+    const o=vp+(rv+i)*24;
+    for(let k=0;k<3;k++){const v=F(o+k*4);pos[3*i+k]=v;mn[k]=Math.min(mn[k],v);mx[k]=Math.max(mx[k],v)}
+    // D3D packed colour is BGRA in the file; the renderer expects RGBA.
+    color[4*i]=A[o+14];color[4*i+1]=A[o+13];color[4*i+2]=A[o+12];color[4*i+3]=A[o+15];
+    uv[2*i]=F(o+16);uv[2*i+1]=F(o+20);
+   }
+   const mt=texOf(p),M={off:vb,poff:p,pk,np:owned.length,name:inlineName(p),nv:vc,pos,uv,color,idx:Uint32Array.from(idx),tex:mt.tex,texOffset:mt.texOffset,materialOffset:mt.materialOffset,material:mt.material,bb:[mn,mx],sharedVertexBuffer:true,vertexBufferOffset:vb,vertexStart:rv,indexStart:ri,indexCount:ic,partDescriptor};
+   out.push(M);
+  });
+ }
  // Build one canonical model registry.  Pointer chains, script references and
  // descriptor-only records are evidence sources that contribute memberships;
  // none of them is allowed to silently consume/overwrite a part from another.

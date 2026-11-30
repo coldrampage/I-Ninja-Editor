@@ -289,12 +289,12 @@ class SiAn{
    else if(mn==='native'||mn==='native_y'){const[nm,ins,outs,nin,nout]=this.native(i);if(nm.startsWith('Debug_')||nm.startsWith('Nop'))continue;
     const base=i.form==='nat_a'?i.a:i.b,n=Math.max(nout,(outs.length||(ins.length===1&&ins[0]==='?'))?1:0);for(let k=0;k<n;k++)W.add(base+k)}}
   return W}
- run(offs,ninit,W){const w=this.w,A=w.A,U=w.U,self=this,offset=new Set(offs);
+ run(offs,ninit,W,scope='entry'){const w=this.w,A=w.A,U=w.U,self=this,offset=new Set(offs);
   const targets=new Set(),back=new Set();
   for(const o of offs){const i=this.ins.get(o);for(const t of i.targets)if(offset.has(t))targets.add(t);
    if((['jmp','jnz','jz'].includes(i.mn)||i.form.startsWith('br_'))&&i.targets.length&&i.targets[0]<=o&&offset.has(i.targets[0]))back.add(i.targets[0])}
   const seed={};for(let k=0;k<ninit;k++)if(!W.has(k))seed[k]=['y',k];let st=Object.assign({},seed);
-  const L=[],stack=[];let nb=0;const facts={nat:{},spawn:[],spawnDetails:[],tested:new Set(),sw:new Set()},uses={};let spawnOffset=[0,0,0],savedSpawnOffset=null;
+  const L=[],stack=[];let nb=0;const facts={nat:{},spawn:[],spawnDetails:[],calls:[],tested:new Set(),sw:new Set()},uses={};let spawnOffset=[0,0,0],savedSpawnOffset=null;
   const emit=(l,t,b=null,k=null,alt=null,pair=null)=>L.push({l,t,b,k,alt,pair});
   const closeTo=off=>{while(stack.length&&stack[stack.length-1].kind==='if'&&stack[stack.length-1].end<=off){const b=stack.pop();emit(2,'}',b.id,'c')}};
   const ysyms=v=>{const r=[];if(v){if(v[0]==='y')r.push(v[1]);else if(v[0]==='x')for(const m of v[1].matchAll(/@(\d+)/g))r.push(+m[1])}return r};
@@ -319,11 +319,11 @@ class SiAn{
    else if(targets.has(o))st=Object.assign({},seed);
    const mn=i.mn,f=i.form;
    if(mn==='mov'&&f==='rr')st[i.a]=R(i.c);
-   else if(mn==='mov'&&f==='ri8')st[i.a]=['i',s8(i.c)];
+   else if(mn==='mov'&&f==='ri8')st[i.a]=['i',s8(i.c),{off:i.off,kind:'ri8',raw:i.c,relocated:false}];
    else if(mn==='mov'&&f==='ri32'){const v=i.ext[0];
-    if(w.rel.has(i.off+4)){let s=siCstr(A,v);s=(s&&s.length>1&&siPrint(s))?s:null;if(s){let hasReloc=false;for(let p=v&~3;p<=v+s.length;p+=4)if(w.rel.has(p)){hasReloc=true;break}if(hasReloc)s=null}st[i.a]=this.cls.has(v)?['c',this.cls.get(v)]:(s?['s',s]:['p',v])}
-    else st[i.a]=['i',v]}
-   else if(mn==='fmov')st[i.a]=['f',i.c*0.125];
+    if(w.rel.has(i.off+4)){let s=siCstr(A,v);s=(s&&s.length>1&&siPrint(s))?s:null;if(s){let hasReloc=false;for(let p=v&~3;p<=v+s.length;p+=4)if(w.rel.has(p)){hasReloc=true;break}if(hasReloc)s=null}const src={off:i.off,kind:'ri32',raw:v,relocated:true};st[i.a]=this.cls.has(v)?['c',this.cls.get(v),src]:(s?['s',s,src]:['p',v,src])}
+    else st[i.a]=['i',v,{off:i.off,kind:'ri32',raw:v,relocated:false}]}
+   else if(mn==='fmov')st[i.a]=['f',i.c*0.125,{off:i.off,kind:'rf8',raw:i.c,relocated:false}];
    else if(mn==='li2'||mn==='li3'){const rr=[i.a,i.b,i.c];i.ext.forEach((v,k)=>{if(k<3)st[rr[k]]=['i',v]})}
    else if(mn==='clr'){[i.a,i.b,i.c].slice(0,+f[3]).forEach(g=>st[g]=['i',0])}
    else if(mn==='copy'){for(let k=0;k<i.c;k++)st[i.a+k]=R(i.b+k)}
@@ -344,6 +344,11 @@ class SiAn{
     if(nm.startsWith('Strat_Spawn')){const cls=args.length?args[0]:null,init=[];for(let k=0;k<8;k++)init.push(R(base+2+k));while(init.length&&init[init.length-1]===null)init.pop();
      const childName=cls&&cls[0]==='c'?cls[1]:'?';txt=nm+' -> '+vs(cls)+(init.length?'  init('+init.map(v=>vs(v)).join(', ')+')':'');facts.spawn.push(childName);facts.spawnDetails.push({name:childName,offset:spawnOffset.slice(),call:i.off,init:init.map(v=>v?{kind:v[0],value:v[1]}:null),conditions:stack.filter(x=>x.kind==='if'&&x.condition).map(x=>x.condition)});init.forEach((v,k)=>useSyms(v,nm,2+k,null))}
     else{const shown=[],names=SI_ARGN[nm]||[];args.forEach((v,j)=>{const ty=j<types.length?types[j]:null;useSyms(v,nm,j,ty);if(v===null&&single)return;const s=vs(v,ty);shown.push(j<names.length&&args.length>1?names[j]+'='+s:s)});txt=nm+'('+shown.join(', ')+')'}
+    // Keep provenance for literal arguments so the object inspector can edit
+    // the exact instruction that produced a native-call parameter. Values
+    // derived through arithmetic or supplied by initial registers remain
+    // deliberately non-editable here.
+    if(!nm.startsWith('Debug_')&&!nm.startsWith('Nop'))facts.calls.push({native:nm,call:i.off,scope,className:this.modelClass,args:args.map((v,j)=>{const type=j<types.length?types[j]:null;let value=v?v[1]:null;if(v&&type==='f'&&v[0]==='i')value=siFB(v[1]);return{index:j,name:(SI_ARGN[nm]||[])[j]||('arg'+j),type,valueKind:v?v[0]:null,value,source:v&&v[2]?{...v[2]}:null}})});
     if(nm==='Strat_SaveTransform')savedSpawnOffset=spawnOffset.slice();
     else if(nm==='Strat_RestoreTransform'&&savedSpawnOffset)spawnOffset=savedSpawnOffset.slice();
     else {const mm=nm.match(/^Strat_MoveLocal([XYZ])(Neg)?$/);if(mm&&args.length){const axis='XYZ'.indexOf(mm[1]),v=args[0],ty=types[0],n=v&&(v[0]==='f'?Number(v[1]):v[0]==='i'&&ty==='f'?siFB(v[1]):v[0]==='i'?Number(v[1]):NaN);if(Number.isFinite(n))spawnOffset[axis]+=(mm[2]?-1:1)*n}}
@@ -395,12 +400,12 @@ function siClass(az,c,owned){const modelRefStart=az.modelRefs.length;az.modelCla
  // the initial register as written before the entry routine can consume it.
  const entryOffsets=new Set(),entrySeen=new Set(),entryTodo=[c.entry];
  while(entryTodo.length){const p=entryTodo.pop();if(entrySeen.has(p))continue;entrySeen.add(p);const[offs,calls]=az.reach([p]);for(const o of offs)entryOffsets.add(o);for(const call of calls)if(!entrySeen.has(call))entryTodo.push(call)}
- const W=az.written([...every].sort((a,b)=>a-b)),entryW=az.written([...entryOffsets].sort((a,b)=>a-b)),ninit=c.ninit,fa={nat:{},spawn:[],tested:new Set(),sw:new Set()},ua={};
- const absorb=(f,u)=>{for(const k in f.nat)fa.nat[k]=(fa.nat[k]||0)+f.nat[k];fa.spawn.push(...f.spawn);f.tested.forEach(x=>fa.tested.add(x));f.sw.forEach(x=>fa.sw.add(x));for(const k in u)(ua[k]=ua[k]||[]).push(...u[k])};
+ const W=az.written([...every].sort((a,b)=>a-b)),entryW=az.written([...entryOffsets].sort((a,b)=>a-b)),ninit=c.ninit,fa={nat:{},spawn:[],calls:[],tested:new Set(),sw:new Set()},ua={};
+ const absorb=(f,u)=>{for(const k in f.nat)fa.nat[k]=(fa.nat[k]||0)+f.nat[k];fa.spawn.push(...f.spawn);fa.calls.push(...(f.calls||[]));f.tested.forEach(x=>fa.tested.add(x));f.sw.forEach(x=>fa.sw.add(x));for(const k in u)(ua[k]=ua[k]||[]).push(...u[k])};
  const handlers=[],briefs=[];let entryInitialSpawns=[],entrySpawnDetails=[];
- for(const h of code){const[L,f,u]=az.run(h.offs,ninit,h.n==='entry'?entryW:W);absorb(f,u);if(h.n==='entry'){entryInitialSpawns=[...new Set(f.spawn.filter(x=>x&&x!=='?'))].slice(0,8);entrySpawnDetails=f.spawnDetails.slice(0,16)}handlers.push({id:h.n,on:h.d,t:[0,1,2].map(l=>siRender(L,l))});
+ for(const h of code){const[L,f,u]=az.run(h.offs,ninit,h.n==='entry'?entryW:W,h.n);absorb(f,u);if(h.n==='entry'){entryInitialSpawns=[...new Set(f.spawn.filter(x=>x&&x!=='?'))].slice(0,8);entrySpawnDetails=f.spawnDetails.slice(0,16)}handlers.push({id:h.n,on:h.d,t:[0,1,2].map(l=>siRender(L,l))});
   for(const x of L)if(x.l===0&&x.k===null&&!x.t.startsWith('Strat_Enable')&&!x.t.startsWith('Strat_Die'))briefs.push(x.t)}
- const subs=[];for(const[s,offs]of [...sub.entries()].sort((a,b)=>a[0]-b[0])){if(!offs||!offs.length)continue;const[L,f,u]=az.run(offs,ninit,entryOffsets.has(s)?entryW:W);absorb(f,u);subs.push({id:az.subname.get(s),on:'called subroutine',t:[0,1,2].map(l=>siRender(L,l))})}
+ const subs=[];for(const[s,offs]of [...sub.entries()].sort((a,b)=>a[0]-b[0])){if(!offs||!offs.length)continue;const[L,f,u]=az.run(offs,ninit,entryOffsets.has(s)?entryW:W,az.subname.get(s)||'sub');absorb(f,u);subs.push({id:az.subname.get(s),on:'called subroutine',t:[0,1,2].map(l=>siRender(L,l))})}
  const nat=fa.nat,tags=SI_TAGS.filter(([t,pre])=>Object.keys(nat).some(n=>swa(n,pre))).map(x=>x[0]);
  if(roots.some(e=>e[2].startsWith('collision')))tags.push('Touch trigger');if(roots.some(e=>e[2].includes('message')))tags.push('Message handler');
  if(roots.some(e=>/^(every|once|random)/.test(e[2])))tags.push('Timer');if('Strat_Die' in nat)tags.push('Can remove itself');
@@ -416,7 +421,7 @@ function siClass(az,c,owned){const modelRefStart=az.modelRefs.length;az.modelCla
  // that only occur in message/animation/timer handlers. These entry refs are
  // the best evidence for the object's initial map appearance.
  for(const ref of az.modelRefs.slice(modelRefStart)){ref.scope=entryOffsets.has(ref.call)?'entry':'handler';ref.classEntry=c.entry;ref.conditions=Array.isArray(ref.conditions)?ref.conditions:[]}
- return{name:c.name,tags,brief,handlers,subs,roles,spawns:[...new Set(fa.spawn.filter(x=>x!=='?'))].sort(),entryInitialSpawns,entrySpawnDetails}}
+ return{name:c.name,entry:c.entry,tags,brief,handlers,subs,roles,parameters:fa.calls,spawns:[...new Set(fa.spawn.filter(x=>x!=='?'))].sort(),entryInitialSpawns,entrySpawnDetails}}
 function siInstRegs(az,inst,ci){const w=az.w,A=w.A,c=w.classes[inst.cls],out=[];
  for(let k=0;k<Math.min(c.ninit,16);k++){const loc=inst.init+4*k,v=w.U(loc),isp=w.rel.has(loc);
   const s=isp&&v>0&&v<A.length?siPrint(siCstr(A,v)):null,ty=(ci.roles[k]||{}).ty;let txt;
@@ -428,7 +433,7 @@ function analyseStrats(A,B,classes){const w=siWad(A,B);if(!w)return null;const a
  const order=w.classes.map((c,i)=>i).sort((a,b)=>w.classes[a].entry-w.classes[b].entry),lo={};let prev=0;for(const k of order){lo[k]=[prev,w.classes[k].entry];prev=w.classes[k].entry}
  const keys=[];
  w.classes.forEach((c,k)=>{const[a0,b0]=lo[k],owned=[];c.events.forEach(([key,p],i)=>{if(p&&a0<p&&p<b0&&az.ins.has(p))owned.push([i,key,p])});
-  let ci;try{ci=siClass(az,c,owned)}catch(e){console.error('script analysis failed for',c.name,e);ci={name:c.name,tags:[],brief:'(analysis failed: '+e+')',handlers:[],subs:[],roles:{},spawns:[]}}
+  let ci;try{ci=siClass(az,c,owned)}catch(e){console.error('script analysis failed for',c.name,e);ci={name:c.name,tags:[],brief:'(analysis failed: '+e+')',handlers:[],subs:[],roles:{},parameters:[],spawns:[]}}
   const key=c.name+'@'+siHash(JSON.stringify(ci));classes[key]=ci;keys.push(key)});
  const links={};for(const[ii,rg]of w.links)(links[ii]=links[ii]||[]).push(rg);
  const res=w.instances.map((inst,n)=>{if(inst.cls<0)return null;const key=keys[inst.cls],r=siInstRegs(az,inst,classes[key]),l=[];

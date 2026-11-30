@@ -2,8 +2,8 @@
 import {
   parseVol, wadName, readWad, instances, parseLcm, parseColl, alphaProps,
   mergeBB, bbox, xboxVerts, xboxInstances, analyseStrats, bigbInfo
-} from './vol-core.js?v=step146-strat-appearance-preview';
-import { previewFrameIndex, previewUvOffset, previewUvRotation } from './material-preview.js?v=step146-strat-appearance-preview';
+} from './vol-core.js?v=step216-bundle-textures-1024';
+import { previewFrameIndex, previewUvOffset, previewUvRotation } from './material-preview.js?v=step216-bundle-textures-1024';
 
 const $=id=>document.getElementById(id),cv=$('gl'),lc=$('lbl'),lg=lc.getContext('2d');
 const renderer=new THREE.WebGLRenderer({canvas:cv,antialias:true}),scene=new THREE.Scene();scene.background=new THREE.Color(0x14161a);

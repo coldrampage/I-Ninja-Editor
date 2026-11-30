@@ -1,12 +1,13 @@
 // Project lifecycle: project JSON loading/saving and patched VOL/AVL generation.
 // All mutable editor state and format-specific helpers are supplied by the coordinator.
-import { applyTextureOps } from './texture-tools.js?v=step146-strat-appearance-preview';
-import { siWad, instances as parseLcsInstances, parseLcm, wadName } from './vol-core.js?v=step146-strat-appearance-preview';
-import { collisionWadSnapshot } from './collision-diagnostics.js?v=step146-strat-appearance-preview';
+import { applyTextureOps } from './texture-tools.js?v=step216-bundle-textures-1024';
+import { siWad, instances as parseLcsInstances, parseLcm, wadName } from './vol-core.js?v=step216-bundle-textures-1024';
+import { collisionWadSnapshot } from './collision-diagnostics.js?v=step216-bundle-textures-1024';
 import { planTints, applyTintData } from './class-tint.js';
-import {parseIninjaLevelBundle, base64ToBytes} from './custom-models.js?v=step146-strat-appearance-preview';
-import {makeInilevelStratAsset} from './inilevel-strat-adapter.js?v=step146-strat-appearance-preview';
-import {appendInilevelRender, makeEmptyStandaloneLcm, inspectSpatialCellRoot, findLevelDrawQueues} from './native-level-writer.js?v=step146-strat-appearance-preview';
+import {parseIninjaLevelBundle, base64ToBytes} from './custom-models.js?v=step216-bundle-textures-1024';
+import {makeInilevelStratAsset} from './inilevel-strat-adapter.js?v=step216-bundle-textures-1024';
+import {appendInilevelRender, makeEmptyStandaloneLcm, inspectSpatialCellRoot, findLevelDrawQueues} from './native-level-writer.js?v=step216-bundle-textures-1024';
+import { preferredCleanDonorLcm } from './sky-environment-policy.js?v=step178-paired-sky-donor';
 function inilevelBounds(data) {
   const bounds = [[Infinity, Infinity, Infinity], [-Infinity, -Infinity, -Infinity]];
   let count = 0;
@@ -63,7 +64,7 @@ export function installProjectManager({
   getProject, setProject,
   isVol, getWad, volOf, getVolName, loadedVols,
   buildScriptWadsFp, sndPlan, avlLoad, avlOk, vbase, getAvl,
-  sourceClass, unzero, onProjectLoaded = () => {}
+  sourceClass, unzero, playableCharacter = null, onProjectLoaded = () => {}
 }) {
   const $ = id => Viewer.$(id);
   // Build snapshots stay in memory for this editor session so the user can
@@ -75,11 +76,14 @@ export function installProjectManager({
     j.scripts = j.scripts || {};
     j.prefabs = Array.isArray(j.prefabs) ? j.prefabs : [];
     j.levelModels = Array.isArray(j.levelModels) ? j.levelModels : [];
+    for (const model of j.levelModels) if (model && typeof model === 'object') delete model.skyEnvironmentSourceLcs; // Step 178: sky source is always the selected donor's paired LCS.
     j.wads = j.wads || {};
     j.textures = j.textures || {};
     j.tints = j.tints || {};
     j.audioAssets = j.audioAssets || {};
     j.display = j.display || {};
+    j.playerCharacter = {...{enabled:false,profile:'twikki',replaceMain:true,replaceEyeball:true,hideHead:true,customFillAllSkinSlots:true,customFillAllSkinSlotsExplicit:false}, ...(j.playerCharacter && typeof j.playerCharacter === 'object' ? j.playerCharacter : {})};
+    if (j.playerCharacter.customFillAllSkinSlotsExplicit !== true) j.playerCharacter.customFillAllSkinSlots = true;
     j.customModels = j.customModels && typeof j.customModels === 'object' ? j.customModels : {};
     for (const w in j.customModels) { const C = j.customModels[w] && typeof j.customModels[w] === 'object' ? j.customModels[w] : {}; C.assets = Array.isArray(C.assets) ? C.assets : []; C.instances = Array.isArray(C.instances) ? C.instances : []; j.customModels[w] = C; }
     for (const w in j.tints) j.tints[w].inst = j.tints[w].inst || {};
@@ -237,7 +241,7 @@ export function installProjectManager({
       for (const f of Viewer.files) if (f.vol) vv[f.vol] = f.buf.byteLength;
       PRJ.vols = vv;
       const scr = buildScriptWadsFp();
-      dl([JSON.stringify({app:'ininja-editor', v:1, vols:PRJ.vols, models:PRJ.models || {}, customModels:PRJ.customModels || {}, levelModels:PRJ.levelModels || [], prefabs:PRJ.prefabs || [], audioAssets:PRJ.audioAssets || {}, wads, scripts:scr, textures:texturesFp(), tints:tintsFp(), display:PRJ.display || {}}, null, 1)], 'ininja-project.json', 'application/json');
+      dl([JSON.stringify({app:'ininja-editor', v:1, vols:PRJ.vols, models:PRJ.models || {}, customModels:PRJ.customModels || {}, levelModels:PRJ.levelModels || [], prefabs:PRJ.prefabs || [], audioAssets:PRJ.audioAssets || {}, wads, scripts:scr, textures:texturesFp(), tints:tintsFp(), display:PRJ.display || {}, playerCharacter:PRJ.playerCharacter || {enabled:false,profile:'twikki',replaceMain:true,replaceEyeball:true,hideHead:true,customFillAllSkinSlots:true,customFillAllSkinSlotsExplicit:false}}, null, 1)], 'ininja-project.json', 'application/json');
       $('ed_sum').textContent = 'project saved: ' + Object.keys(wads).length + ' level(s) with instance edits, ' + Object.keys(scr).length + ' with code edits, ' + (PRJ.prefabs || []).length + ' prefab favourite(s), ' + Object.values(PRJ.customModels || {}).reduce((n,c)=>n+(c.assets||[]).length,0) + ' imported custom model asset(s), ' + (PRJ.levelModels || []).length + ' imported level-model bundle(s) (build mode, target and preview data saved)';
     } catch (x) {
       $('ed_sum').textContent = 'save failed: ' + x;
@@ -298,7 +302,25 @@ export function installProjectManager({
       if (missingNativeStartLcs.length) throw 'load the paired LCS file(s) to place native static geometry near NinjaStartPoint: ' + missingNativeStartLcs.join(', ') + ' (or select Preserve bundle world coordinates)';
       const missingNativeLcms = nativeLevelModelWads.filter(w => !getWad(w));
       if (missingNativeLcms.length) throw 'load the source VOL containing these native LCM target(s): ' + missingNativeLcms.join(', ');
-      const names = [...new Set([...Object.keys(wads), ...Object.keys(sc), ...Object.keys(tx), ...Object.keys(tn), ...customModelWads, ...levelModelWads, ...nativeLevelModelWads])].filter(w => getWad(w));
+      const pcConfig = {...{enabled:false,profile:'twikki',replaceMain:true,replaceEyeball:true,hideHead:true,customFillAllSkinSlots:true,customFillAllSkinSlotsExplicit:false}, ...(getProject().playerCharacter || {})};
+      if (pcConfig.customFillAllSkinSlotsExplicit !== true) pcConfig.customFillAllSkinSlots = true;
+      if (pcConfig.enabled && pcConfig.profile === 'custom') {
+        if (!pcConfig.replaceMain && !pcConfig.replaceEyeball) throw 'Select the main Ninja body, the eyeball-riding variants, or both for the custom .inichar replacement.';
+        if (!pcConfig.customRiggedCharacter || !pcConfig.customRiggedCharacter.bundle) throw 'Custom character profile is selected but no validated .inichar asset is stored in this project.';
+      }
+      let pcDiscovery = {wads:[],found:new Map(),scanWarnings:[],volumes:loadedVols(),missingVolumes:[]};
+      if (pcConfig.enabled) {
+        if (!playableCharacter || typeof playableCharacter.discoverTargets !== 'function' || typeof playableCharacter.patchWad !== 'function') throw 'playable-character build support is not installed in this editor build';
+        if (pcConfig.profile === 'twikki' && (pcConfig.replaceMain || pcConfig.replaceEyeball) && !getWad('30-00.LCS')) throw 'load 30.vol (or extract 30.vol from 30.zip) containing 30-00.LCS for the Twikki retarget profile';
+        if (pcConfig.replaceMain && !getWad('9-95.LCS')) throw 'load 09.vol containing 9-95.LCS before building the main playable-character replacement';
+        const nativeNpcProfile = !['twikki','custom','malakai'].includes(pcConfig.profile);
+        if (pcConfig.replaceEyeball || nativeNpcProfile) {
+          const missingEyeball = ['10-99.LCS','70-99.LCS'].filter(w => !getWad(w));
+          if (missingEyeball.length) throw 'load the volumes containing both eyeball character variants (' + missingEyeball.join(', ') + ')' + (nativeNpcProfile ? '; both variants are included automatically with base-game character presets.' : ', or turn off the eyeball-variant option');
+        }
+        pcDiscovery = playableCharacter.discoverTargets(pcConfig);
+      }
+      const names = [...new Set([...Object.keys(wads), ...Object.keys(sc), ...Object.keys(tx), ...Object.keys(tn), ...customModelWads, ...levelModelWads, ...nativeLevelModelWads, ...(pcConfig.enabled ? pcDiscovery.wads : [])])].filter(w => getWad(w));
       const pend = [...new Set([...pending(wads), ...Object.keys(sc).filter(w => !getWad(w)).map(w => sc[w].vol || w.split('-')[0] + '.vol'), ...customModelWads.filter(w => !getWad(w)).map(w => w.split('-')[0] + '.vol'), ...levelModelWads.filter(w => !getWad(w)).map(w => volOf(w) || w.split('-')[0] + '.vol'), ...nativeLevelModelWads.filter(w => !getWad(w)).map(w => volOf(w) || w.split('-')[0] + '.vol')])];
       if (!names.length && !standaloneRecords.length) {
         const importedLevelBundles = (getProject().levelModels || []).filter(r => r && typeof r.bundle === 'string').length;
@@ -313,7 +335,7 @@ export function installProjectManager({
         (standaloneByVol[volume] = standaloneByVol[volume] || []).push(record);
       }
       const buildVolumes = [...new Set([...Object.keys(byVol), ...Object.keys(standaloneByVol)])];
-      const srcWad = n => getWad(n), healed = [], outs = [], texRep = [], tintRep = [], customModelReports = [], nativeLevelReports = [], standaloneReports = [];
+      const srcWad = n => getWad(n), healed = [], outs = [], texRep = [], tintRep = [], customModelReports = [], nativeLevelReports = [], standaloneReports = [], playableCharacterReports = [], playableCharacterWarnings = [...(pcDiscovery.scanWarnings || [])];
       let i = 0;
       for (const V of buildVolumes) {
         const rep = {}, additions = {}, avlAdditions = {}, plans = {};
@@ -413,6 +435,12 @@ export function installProjectManager({
             customModelReports.push(w + ': ' + cm.added.models + ' native model(s), ' + cm.added.instances + ' STRAT instance(s), ' + cm.added.textures + ' texture(s)' + (cm.templateSource ? ' using STRAT template from ' + cm.templateSource : '') + (cm.templateName ? ', render template ' + cm.templateName : '') + (cm.added.collisions ? ', ' + cm.added.collisions + ' private CollMesh collision(s)' + (cm.collisionTemplateSource ? ' using CollMesh from ' + cm.collisionTemplateSource : '') : ''));
           }
           if (tx[w]) { const t = applyTextureOps(r0.A, r0.B, tx[w].ops); r0 = {A:t.A, B:t.B}; texRep.push(w + ': ' + t.report.join('; ')); }
+          if (pcConfig.enabled && pcDiscovery.found.has(w)) {
+            const pcResult = playableCharacter.patchWad({wadName:w,A:r0.A,B:r0.B,config:pcConfig});
+            r0 = {A:pcResult.A,B:pcResult.B};
+            if (pcResult.actions?.length) playableCharacterReports.push(w + ': ' + pcResult.actions.map(a => a.kind ? a.kind + (a.className ? ' (' + a.className + ')' : '') : a.kind === 'main-player' || a.kind === 'eyeball-player' ? a.kind : JSON.stringify(a)).join(', '));
+            if (pcResult.warnings?.length) playableCharacterWarnings.push(...pcResult.warnings);
+          }
           const r = EC.healResDir(r0.A, r0.B, baseResourceFixups);
           if(hasCustomBuild)recordCollisionDiagnostics(w,V,baseA,baseB,beforeCustomA,beforeCustomB,afterCustomA,afterCustomB,r.A,r.B,buildCustomRec);
           if (r.added.tex || r.added.mesh || (r.removed && (r.removed.tex || r.removed.mesh || r.removed.invalidVertexResources))) healed.push(w + ' (+' + r.added.tex + ' tex, +' + r.added.mesh + ' mesh' + (r.removed && (r.removed.tex || r.removed.mesh || r.removed.invalidVertexResources) ? ', removed ' + r.removed.tex + ' stale tex, ' + r.removed.mesh + ' stale mesh and ' + r.removed.invalidVertexResources + ' malformed vertex resource(s)' : '') + ')');
@@ -448,9 +476,10 @@ export function installProjectManager({
             donor = resolvePair(selectedTemplate);
             if (!donor) throw id + ': could not resolve the selected template LCS/LCM pair inside ' + V;
           } else {
+            const autoExcludedDonorNames = String(V).toLowerCase() === '40.vol' ? new Set(['40-66.lcm', '40-78.lcm']) : new Set();
             const candidateFiles = requestedCleanDonor
               ? (Viewer.files || []).filter(f => f && f.name.toLowerCase() === requestedCleanDonor.toLowerCase() && String(f.vol || '').toLowerCase() === String(V).toLowerCase())
-              : (Viewer.files || []).filter(f => f && /\.LCM$/i.test(f.name || '') && String(f.vol || '').toLowerCase() === String(V).toLowerCase());
+              : (Viewer.files || []).filter(f => f && /\.LCM$/i.test(f.name || '') && String(f.vol || '').toLowerCase() === String(V).toLowerCase() && !autoExcludedDonorNames.has(f.name.toLowerCase()));
             const candidates = candidateFiles
               .map(f => resolvePair(f.name))
               .filter(Boolean)
@@ -468,11 +497,10 @@ export function installProjectManager({
                 return {...pair, parsed, donorTitle:title, donorEntities:entities, donorRisk:risk, donorSpecialReasons:[...(specialTitle?['special title']:[]), ...(bossClasses.length?['boss classes: '+bossClasses.join(', ')]:[]), ...(entityError?['unreadable LCS: '+entityError]:[])], rootInfo, drawQueueInfo, drawQueueError};
               })
               .filter(pair => pair.parsed && pair.parsed.parts > 0)
-              // Runtime-confirmed donors outrank render-part count. These are
-              // grounded in user in-game tests: 30-17 works; 50-00 works while
-              // the formerly-smallest 50-05 donor does not load reliably.
+              // Retain deterministic volume-specific base/donor preferences.
+              // The selected donor's own paired LCS is also the only optional sky source.
               .sort((a, b) => {
-                const preferred = {'30.vol':'30-17.LCM','50.vol':'50-00.LCM'}[String(V).toLowerCase()] || '';
+                const preferred = preferredCleanDonorLcm(V) || '';
                 const ap = a.lcmName.toLowerCase() === preferred.toLowerCase() ? 0 : 1;
                 const bp = b.lcmName.toLowerCase() === preferred.toLowerCase() ? 0 : 1;
                 return ap - bp || a.donorRisk - b.donorRisk || a.parsed.parts - b.parsed.parts || a.lcmName.localeCompare(b.lcmName);
@@ -481,19 +509,24 @@ export function installProjectManager({
             if (requestedCleanDonor && !candidates.length) throw id + ': selected clean donor ' + requestedCleanDonor + ' is not a readable LCS/LCM pair inside ' + V;
             const viable = candidates.filter(candidate => candidate.rootInfo && candidate.rootInfo.ok && candidate.drawQueueInfo && !candidate.donorSpecialReasons.some(reason => reason.startsWith('unreadable LCS:')));
             const safeViable = viable.filter(candidate => candidate.donorRisk === 0);
-            const preferredRuntimeDonor = {'30.vol':'30-17.LCM','50.vol':'50-00.LCM'}[String(V).toLowerCase()] || '';
-            const knownRuntimeGood = preferredRuntimeDonor ? viable.find(candidate => candidate.lcmName.toLowerCase() === preferredRuntimeDonor.toLowerCase()) : null;
-            // A confirmed in-game donor is allowed to outrank heuristic risk
-            // labels. This preserves known working 30-17 and 50-00 choices,
-            // while leaving untested candidates under the conservative filter.
+            const preferredDonorName = preferredCleanDonorLcm(V) || '';
+            const requirePreferredDonor = !!preferredDonorName;
+            const preferredDonor = preferredDonorName ? viable.find(candidate => candidate.lcmName.toLowerCase() === preferredDonorName.toLowerCase()) : null;
+            // Preferred candidates may outrank the generic hub/boss risk heuristic
+            // only when their LCM/LCS pair is structurally compatible and their
+            // paired PCA entry is available in the loaded AVL.
             const orderedCandidates = requestedCleanDonor
               ? viable
-              : [...(knownRuntimeGood ? [knownRuntimeGood] : []), ...safeViable.filter(candidate => candidate !== knownRuntimeGood)];
+              : [...(preferredDonor ? [preferredDonor] : []), ...safeViable.filter(candidate => candidate !== preferredDonor)];
             if (!requestedCleanDonor && !orderedCandidates.length && viable.length) failures.push('all spatially compatible donors appear to be unverified boss/hub streams; choose a Clean donor LCM explicitly to override the safety filter');
             for (const candidate of orderedCandidates) {
               const sourceId = candidate.lcsName.replace(/\.LCS$/i, ''), sourcePcaName = sourceId + '.PCA';
               const pcaEntry = avl.list.find(x => x.name.toLowerCase() === sourcePcaName.toLowerCase());
-              if (!pcaEntry) { failures.push(candidate.lcmName + ': no paired ' + sourcePcaName + ' in ' + avl.name); continue; }
+              if (!pcaEntry) {
+                failures.push(candidate.lcmName + ': no paired ' + sourcePcaName + ' in ' + avl.name);
+                if (!requestedCleanDonor && requirePreferredDonor && candidate === preferredDonor) throw id + ': the configured preferred base/donor ' + candidate.lcmName + ' requires its paired ' + sourcePcaName + ' in ' + avl.name + '; refusing to fall back to a different base/donor because the preferred donor has not been validated with this archive. Load its matching retail AVL or explicitly select another donor.';
+                continue;
+              }
               if (record.placementMode !== 'world') {
                 const start = candidate.donorEntities.find(entity => entity && entity.n === 'NinjaStartPoint');
                 if (!start || !Array.isArray(start.p) || !start.p.every(Number.isFinite)) { failures.push(candidate.lcmName + ': no readable NinjaStartPoint for spawn-relative placement'); continue; }
@@ -502,7 +535,10 @@ export function installProjectManager({
                 emptySeed = makeEmptyStandaloneLcm(candidate.lcm.A, candidate.lcm.B, candidate.lcmName, EC);
                 donor = candidate;
                 break;
-              } catch (error) { failures.push(candidate.lcmName + ': ' + (error && error.message || error)); }
+              } catch (error) {
+                failures.push(candidate.lcmName + ': ' + (error && error.message || error));
+                if (!requestedCleanDonor && requirePreferredDonor && candidate === preferredDonor) throw id + ': the configured preferred base/donor ' + candidate.lcmName + ' could not be converted; refusing to fall back to a different base/donor because the preferred donor has not been validated with this archive: ' + (error && error.message || error);
+              }
             }
             if (!donor) {
               const rejected = candidates.filter(candidate => !candidate.rootInfo?.ok || !candidate.drawQueueInfo || candidate.donorSpecialReasons.some(reason => reason.startsWith('unreadable LCS:'))).map(candidate => candidate.lcmName + ': ' + (!candidate.rootInfo?.ok ? (candidate.rootInfo?.reason || 'unsupported spatial root') : candidate.drawQueueError || candidate.donorSpecialReasons.join(', ') || 'unreadable donor')).slice(0, 8);
@@ -528,7 +564,7 @@ export function installProjectManager({
           const lcmHeaderSize = new DataView(donor.lcmFile.buf, donor.lcmFile.off, donor.lcmFile.size).getUint32(4, true) + 16;
           const lcmHeader = new Uint8Array(donor.lcmFile.buf, donor.lcmFile.off, lcmHeaderSize).slice();
           additions[newLcmName] = EC.packWad(lcmHeader, built.A, built.B);
-          let removedDonorInstances = 0, retainedStartPointCount = 0, copiedHubSkyNames = [], hubSkyLcsName = '';
+          let removedDonorInstances = 0, retainedStartPointCount = 0, copiedHubSkyNames = [], copiedHubSkyOverrides = [], hubSkyLcsName = '', hubSkySkipReason = '';
           if (selectedTemplate) {
             additions[newLcsName] = new Uint8Array(donor.lcsFile.buf, donor.lcsFile.off, donor.lcsFile.size).slice();
           } else {
@@ -550,75 +586,65 @@ export function installProjectManager({
               .filter(Number.isInteger);
             removedDonorInstances = removeInstances.length;
             const cleanOps = {del: removeInstances};
-            let hubSkyWad = null;
+            const hubSkySourceWads = new Map();
             if (record.copyHubSkyEnvironment) {
-              const volumePrefix = id.slice(0, 2);
-              const requestedSkySource = String(record.skyEnvironmentSourceLcs || '').trim();
-              const sameVolumeLcs = (Viewer.files || []).filter(file => file && /\.LCS$/i.test(file.name || '') && String(file.vol || '').toLowerCase() === String(V).toLowerCase());
-              const inspectSkySource = file => {
-                if (!file) return null;
-                let wad = null, entities = [];
-                try { wad = getWad(file.name); if (!wad) return null; entities = parseLcsInstances(wad.A, wad.B); }
-                catch (_) { return null; }
-                const custom = entities.find(entity => entity && /^CustomSkydome$/i.test(entity.n || ''));
-                const blank = entities.find(entity => entity && /^SkydomeBlank$/i.test(entity.n || ''));
-                const dome = custom || blank;
-                return dome ? {name: file.name, wad, entities, dome, custom: !!custom, fog: entities.filter(entity => entity && /^Fog$/i.test(entity.n || ''))} : null;
-              };
-              let skySource = null;
-              if (requestedSkySource) {
-                const selectedFile = sameVolumeLcs.find(file => file.name.toLowerCase() === requestedSkySource.toLowerCase());
-                if (!selectedFile) throw id + ': selected sky source ' + requestedSkySource + ' is not loaded from destination ' + V + '.';
-                skySource = inspectSkySource(selectedFile);
-                if (!skySource) throw id + ': selected sky source ' + requestedSkySource + ' has no readable CustomSkydome or SkydomeBlank instance.';
+              // Step 178: the clean base/donor is also the sky donor. This
+              // deliberately prevents cross-level sky/model/texture imports,
+              // which were unreliable even when descriptor pointers relocated.
+              const skyEntity = donorEntities.find(entity => entity && /^CustomSkydome$/i.test(entity.n || '')) || donorEntities.find(entity => entity && /^SkydomeBlank$/i.test(entity.n || ''));
+              if (!skyEntity) {
+                // A donor with no sky is still a valid clean base. The checkbox
+                // means include the paired sky if present, not fail the build.
+                hubSkySkipReason = 'paired ' + donor.lcsName + ' contains no CustomSkydome or SkydomeBlank; no sky was included';
               } else {
-                // Prefer the actual map/hub definition (-00) when present, then
-                // the optional global fallback (-99), then any local map that
-                // already carries the sky. Different volumes do not use one
-                // universal convention for their sky setup.
-                const orderedFiles = [...sameVolumeLcs].sort((a, b) => {
-                  const rank = file => file.name.toLowerCase() === (volumePrefix + '-00.lcs') ? 0 : file.name.toLowerCase() === (volumePrefix + '-99.lcs') ? 1 : 2;
-                  return rank(a) - rank(b) || a.name.localeCompare(b.name);
-                });
-                for (const file of orderedFiles) { skySource = inspectSkySource(file); if (skySource) break; }
-                if (!skySource) throw id + ': no readable CustomSkydome or SkydomeBlank instance was found in any loaded LCS in ' + V + '. Select/load a level LCS that already contains the sky environment.';
-              }
-              hubSkyLcsName = skySource.name;
-              hubSkyWad = skySource.wad;
-              const dome = skySource.dome;
-              const environmentEntities = [dome, ...skySource.fog];
-              const sourceReports = EC.classReports(hubSkyWad.A, hubSkyWad.B);
+              hubSkyLcsName = donor.lcsName;
+              hubSkySourceWads.set(donor.lcsName.toLowerCase(), donor.lcs);
+              const environmentEntries = [{entity: skyEntity, source: {name: donor.lcsName, wad: donor.lcs}}];
+              const environmentEntities = environmentEntries.map(row => row.entity);
               const donorReports = EC.classReports(donor.lcs.A, donor.lcs.B);
               const classNames = [...new Set(environmentEntities.map(entity => entity.n))];
               cleanOps.classes = [];
               for (const className of classNames) {
+                const sourceEntry = environmentEntries.find(row => row.entity.n === className);
+                const sourceName = sourceEntry.source.name;
+                const sourceReports = EC.classReports(sourceEntry.source.wad.A, sourceEntry.source.wad.B);
                 const sourceReport = sourceReports[className];
-                if (!sourceReport || String(sourceReport.fingerprint || '').startsWith('analysis-error:')) throw id + ': could not verify the ' + className + ' class in ' + hubSkyLcsName + '; sky environment copy was stopped rather than risking a mismatched script.';
+                if (!sourceReport || String(sourceReport.fingerprint || '').startsWith('analysis-error:')) throw id + ': could not verify the ' + className + ' class in ' + sourceName + '; sky environment copy was stopped rather than risking a mismatched script.';
                 const donorReport = donorReports[className];
                 if (!donorReport) {
-                  cleanOps.classes.push({from: {w: hubSkyLcsName, name: className}, variants: []});
+                  cleanOps.classes.push({from: {w: sourceName, name: className}, variants: []});
                 } else if (donorReport.fingerprint !== sourceReport.fingerprint) {
                   // Preserve the donor's existing class and import this source
                   // implementation under a private alias. The copied instance
                   // is rebound to that alias by patchLcs, including its own
                   // class/script/resource closure.
-                  const suffix = hubSkyLcsName.replace(/\.LCS$/i, '').replace(/[^A-Za-z0-9]/g, '_');
+                  const suffix = sourceName.replace(/\.LCS$/i, '').replace(/[^A-Za-z0-9]/g, '_');
                   const alias = className + '__SkySrc_' + suffix;
-                  cleanOps.classes.push({from: {w: hubSkyLcsName, name: className}, variants: [{name: className, alias}]});
+                  cleanOps.classes.push({from: {w: sourceName, name: className}, variants: [{name: className, alias}]});
                 }
               }
-              cleanOps.adds = environmentEntities.map((entity, index) => {
-                if (!Array.isArray(entity.p) || !entity.p.every(Number.isFinite)) throw id + ': ' + hubSkyLcsName + ' contains a ' + entity.n + ' instance without a readable position.';
-                return {id: 'sky-env-' + index, from: {w: hubSkyLcsName, i: entity.i}, p: entity.p, dy: 0};
+              cleanOps.adds = environmentEntries.map((row, index) => {
+                const {entity, source} = row;
+                if (!Array.isArray(entity.p) || !entity.p.every(Number.isFinite)) throw id + ': ' + source.name + ' contains a ' + entity.n + ' instance without a readable position.';
+                // Step 152's in-game-confirmed 20-00 correction established
+                // that a copied CustomSkydome with R1=1 must be normalised to
+                // R1=0 for clean standalone chunks. Apply the same narrow rule
+                // to any volume: preserve the source model, all descriptor-
+                // linked roots/resources and every other register; change only
+                // the new copied instance. Retail source WADs are never edited.
+                const shadowFlag = entity.n === 'CustomSkydome' && entity.params?.[1]?.v === 1 ? {1: 0} : null;
+                if (shadowFlag) copiedHubSkyOverrides.push(entity.n + ' R1 1 -> 0 (shadow model disabled)');
+                return {id: 'sky-env-' + index, from: {w: source.name, i: entity.i}, p: entity.p, dy: 0, ...(shadowFlag ? {regs: shadowFlag} : {})};
               });
               copiedHubSkyNames = environmentEntities.map(entity => entity.n);
+              }
             }
             const stripped = EC.patchLcs(
               donor.lcs.A,
               donor.lcs.B,
               cleanOps,
               donor.lcsName,
-              name => hubSkyWad && String(name).toLowerCase() === hubSkyLcsName.toLowerCase() ? hubSkyWad : null,
+              name => hubSkySourceWads.get(String(name).toLowerCase()) || null,
               {}
             );
             const readbackEntities = parseLcsInstances(stripped.A, stripped.B);
@@ -639,7 +665,9 @@ export function installProjectManager({
           if (selectedTemplate) {
             standaloneReports.push(id + ': cloned ' + donor.lcsName + '/' + donor.lcmName + ' as ' + newLcsName + '/' + newLcmName + ' plus ' + newPcaName + '; appended ' + built.added.parts + ' render part(s), ' + built.added.triangles + ' render triangle(s), ' + built.added.collisionSourceTriangles + ' source collision face(s) routed into ' + built.added.collisionTriangles + ' final KD region placement(s); ' + placementDescription + '. Template STRATs, scenery and existing collision are copied as-is.');
           } else {
-            standaloneReports.push(id + ': created clean custom-only LCM from ' + (requestedCleanDonor ? 'selected clean donor ' : 'automatic safe donor ') + donor.lcmName + (donor.donorTitle ? ' [' + donor.donorTitle + ']' : '') + ' (donor used only for loader/render scaffolding; neutralised ' + emptySeed.report.neutralisedParts + ' draw parts and cleared ' + emptySeed.report.originalCollisionTriangles + ' donor collision triangles); rebuilt ' + newLcsName + ' from donor ' + donor.lcsName + ' with ' + retainedStartPointCount + ' NinjaStartPoint instance(s) retained (' + removedDonorInstances + ' other donor STRAT instances removed; zero spawn points is allowed and one can be copied in manually; donor class definitions/scripts/resources retained as loader scaffolding)' + (copiedHubSkyNames.length ? '; copied hub sky environment [' + copiedHubSkyNames.join(', ') + '] from ' + hubSkyLcsName : '') + '; cloned paired ' + sourcePcaName + ' as ' + newPcaName + '; appended ' + built.added.parts + ' custom render part(s), ' + built.added.triangles + ' render triangle(s), ' + built.added.collisionSourceTriangles + ' source collision face(s) routed into ' + built.added.collisionTriangles + ' final KD region placement(s); ' + placementDescription + '.');
+            const preferredForVolume = String(preferredCleanDonorLcm(V) || '').toLowerCase();
+            const donorSelectionLabel = requestedCleanDonor ? 'selected clean donor ' : donor.lcmName.toLowerCase() === preferredForVolume ? 'automatic preferred donor ' : 'automatic safe donor ';
+            standaloneReports.push(id + ': created clean custom-only LCM from ' + donorSelectionLabel + donor.lcmName + (donor.donorTitle ? ' [' + donor.donorTitle + ']' : '') + ' (donor used only for loader/render scaffolding; neutralised ' + emptySeed.report.neutralisedParts + ' draw parts and cleared ' + emptySeed.report.originalCollisionTriangles + ' donor collision triangles); rebuilt ' + newLcsName + ' from donor ' + donor.lcsName + ' with ' + retainedStartPointCount + ' NinjaStartPoint instance(s) retained (' + removedDonorInstances + ' other donor STRAT instances removed; zero spawn points is allowed and one can be copied in manually; donor class definitions/scripts/resources retained as loader scaffolding)' + (copiedHubSkyNames.length ? '; copied hub sky environment [' + copiedHubSkyNames.join(', ') + '] from ' + hubSkyLcsName + (copiedHubSkyOverrides.length ? '; applied sky setup override(s) [' + copiedHubSkyOverrides.join(', ') + ']' : '') : (hubSkySkipReason ? '; skybox not included (' + hubSkySkipReason + ')' : '')) + '; cloned paired ' + sourcePcaName + ' as ' + newPcaName + '; appended ' + built.added.parts + ' custom render part(s), ' + built.added.triangles + ' render triangle(s), ' + built.added.collisionSourceTriangles + ' source collision face(s) routed into ' + built.added.collisionTriangles + ' final KD region placement(s); ' + placementDescription + '.');
           }
         }
         // Rebuild copied sound PCA blocks, then lay this volume's AVL out again.
@@ -685,6 +713,10 @@ export function installProjectManager({
         (tintRep.length ? ' Colour tints: ' + tintRep.join(' | ') + '.' : '') +
         (customModelReports.length ? ' Custom models: ' + customModelReports.join(' | ') + '.' : '') +
         (nativeLevelReports.length ? ' Native level build: ' + nativeLevelReports.join(' | ') + '.' : '') +
+        (playableCharacterReports.length ? ' Playable character: ' + playableCharacterReports.join(' | ') + '.' : '') +
+        (pcConfig.enabled && pcConfig.hideHead ? ' Head visibility: scanned ' + (pcDiscovery.volumes || []).join(', ') + ' for supported head-script copies.' : '') +
+        (pcConfig.enabled && pcDiscovery.missingVolumes?.length ? ' Coverage note: ' + pcDiscovery.missingVolumes.join(', ') + ' was not loaded, so its LCS files were not scanned for head copies.' : '') +
+        (playableCharacterWarnings.length ? ' Playable-character warnings: ' + playableCharacterWarnings.slice(0,12).join(' | ') + (playableCharacterWarnings.length>12?' | …':'') + '.' : '') +
         (standaloneReports.length ? ' Separate streamed chunk prototype: ' + standaloneReports.join(' | ') + ' The original template pair remains unchanged. A StreamNextArea/transition reference to the new ID is still a separate step; this build does not create a portal, world-map entry or prove in-game streaming.' : '') +
         (customAssets && !customInstances ? ' The project also contains ' + customAssets + ' imported custom model asset(s); place an instance in the Models panel to include one in the game build.' : '') +
         (pend.length ? ' Still to build: ' + pend.join(', ') + ' (load it, open the same project, build).' : '');

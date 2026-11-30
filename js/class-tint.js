@@ -9,9 +9,9 @@
 //        L_tint_<entry>:
 //      The prologue goes into the same code block text the Scripts tab edits, so it is relinked with any code edits the project has.
 // The project stores only  tints: { <wad>: { inst: { "<instance index>": [r,g,b] } } }.
-import { EC } from './editor-core.js?v=step146-strat-appearance-preview';
-import { IA } from './strat-assembler.js';
-import { siWad, fixups } from './vol-core.js?v=step146-strat-appearance-preview';
+import { EC } from './editor-core.js?v=step216-bundle-textures-1024';
+import { IA } from './strat-assembler.js?v=step216-bundle-textures-1024';
+import { siWad, fixups } from './vol-core.js?v=step216-bundle-textures-1024';
 
 const MAGIC = 4411212; // 0x434F4C: a flag value garbage registers will not normally hold
 const EXTRA = 4;

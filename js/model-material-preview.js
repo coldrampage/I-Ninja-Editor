@@ -2,7 +2,7 @@
 // point directly at a texture, a kind-6 animated wrapper, or a kind-7 layered
 // wrapper. Keep the wrapper structure intact so the preview can animate every
 // frame and render every material layer instead of silently using only layer 0.
-import { previewFrameIndex, previewUvOffset, previewUvRotation } from './material-preview.js?v=step146-strat-appearance-preview';
+import { previewFrameIndex, previewUvOffset, previewUvRotation } from './material-preview.js?v=step216-bundle-textures-1024';
 
 export function resolveModelMaterialPasses(materialOffset, materialResources = [], fallbackTextureOffset = 0) {
   const byOffset = materialResources instanceof Map

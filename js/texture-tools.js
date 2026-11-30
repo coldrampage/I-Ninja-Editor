@@ -8,11 +8,26 @@
 //
 // A project stores the user's own TGA bytes (base64) per wad, never any original game data:
 //   textures: [{op:'replace', tex:<object offset>, tga:<base64>}, {op:'add', id:'name', tga:<base64>, assign:[<draw-part offsets>]}]
-import { EC } from './editor-core.js?v=step146-strat-appearance-preview';
-import { fixups, parseTga, parseMaterialResources } from './vol-core.js?v=step146-strat-appearance-preview';
+import { EC } from './editor-core.js?v=step216-bundle-textures-1024';
+import { fixups, parseTga, parseMaterialResources } from './vol-core.js?v=step216-bundle-textures-1024';
 
 const isPow2 = n => n > 0 && (n & (n - 1)) === 0;
-const MIN_DIM = 4, MAX_DIM = 512;
+const MIN_DIM = 4, MAX_DIM = 1024;
+
+// Choose dimensions for the texture-panel import path. Supplying both target
+// dimensions preserves an existing texture's size; otherwise the source image
+// is mapped to its nearest power-of-two size, clamped to the supported editor
+// import range. 1024 is the user-confirmed reliable ceiling; larger sizes produced inconsistent results and runtime crashes.
+function importedTextureDimensions(sourceWidth, sourceHeight, targetWidth = 0, targetHeight = 0) {
+  if (targetWidth > 0 && targetHeight > 0) return { w: Math.min(MAX_DIM, targetWidth), h: Math.min(MAX_DIM, targetHeight) };
+  const near = n => {
+    let p = MIN_DIM;
+    while (p * 2 <= n && p < MAX_DIM) p *= 2;
+    return (n - p) < (p * 2 - n) ? p : Math.min(MAX_DIM, p * 2);
+  };
+  const fit = n => Math.min(MAX_DIM, Math.max(MIN_DIM, isPow2(n) ? n : near(n)));
+  return { w: fit(sourceWidth), h: fit(sourceHeight) };
+}
 
 // ---- quantiser: median cut on (r,g,b,a). rgba = Uint8Array(w*h*4) -> {pal:[[r,g,b,a]...], idx:Uint8Array(w*h)}
 function quantize(rgba, w, h, maxColors = 256) {
@@ -118,4 +133,4 @@ function listTextures(A, B) {
 // Kind-6 animation and kind-7 layered-material wrappers, retained as separate assets.
 function listMaterialResources(A, B) { return parseMaterialResources(A, B); }
 
-export { quantize, encodeTga, tgaInfo, applyTextureOps, listTextures, listMaterialResources, isPow2 };
+export { quantize, encodeTga, tgaInfo, applyTextureOps, listTextures, listMaterialResources, isPow2, MAX_DIM, importedTextureDimensions };

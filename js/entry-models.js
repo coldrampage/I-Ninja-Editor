@@ -192,6 +192,14 @@ function groundTruthSelection(AL, q) {
 }
 
 function resolveBase(AL, q, A, dv, options) {
+  // ControlRoomWindow's entry script installs CR_window01 as its collision
+  // model, then swaps to CR_window_broke only after the glass is damaged.
+  // The first visible setter therefore represents a damaged-state transition,
+  // not the intact default appearance used by a static level preview.
+  if (q?.n === 'ControlRoomWindow') {
+    const intact = singleModelGroupByName(AL, 'CR_window01');
+    if (intact) return { group: intact, reason: 'editor-intact-window-preview-override', certainty: 'unique-intact-window-model', previewOverride: true };
+  }
   const direct = directSelection(AL, q, A, dv, options);
   if (direct?.handled) return direct;
   return direct || groundTruthSelection(AL, q) || indirectClassSelection(AL, q) || { group: null, reason: 'no-entry-model-evidence' };
@@ -216,15 +224,31 @@ function skipSpawnClass(name) {
 }
 function noMapAppearance(name) { return NO_MAP_APPEARANCE.test(name || ''); }
 
-// Robot_SneakDoor_Part offsets itself during entry using its direction vector
-// (prop149) and its first init register. Keep the script-derived -4/+5 local
-// offsets, but do not rotate the child mesh: the previous 180-degree preview
-// correction was not visually correct for the affected placed instances.
-function entryChildTransform(ownerName, childName, detail) {
+// These local transforms mirror the placement calls in the spawned child's
+// entry routine. STRAT angles are fixed-point turns (4096 units = 360°), while
+// the Three.js preview stores local rotations in degrees.
+function entryChildTransform(ownerName, childName, detail, spawnIndex = 0) {
   if (ownerName === 'Robot_SneakDoor' && childName === 'Robot_SneakDoor_Part') {
     const part = Number(detail?.init?.[0]?.value);
     if (part === 0) return { offset: [0, 0, -4], rotation: [0, 0, 0] };
     if (part === 1) return { offset: [0, 0, 5], rotation: [0, 0, 0] };
+  }
+  if (ownerName === 'BIGunTurret' && childName === 'BIGunturretRocket') {
+    const socket = Number(detail?.init?.[0]?.value);
+    const sockets = {
+      1: { offset: [0, 0.5, 0], rotation: [0, 0, 0] },
+      2: { offset: [-0.275, 0.23, 0], rotation: [0, 0, 0] },
+      3: { offset: [0, -0.07, 0], rotation: [0, 0, 0] },
+      4: { offset: [0.275, 0.23, 0], rotation: [0, 0, 0] }
+    };
+    if (sockets[socket]) return sockets[socket];
+  }
+  if (ownerName === 'ControlRoomWindows' && childName === 'ControlRoomWindow') {
+    // The parent raises the saved transform by 2.35 before spawning the panes.
+    // Each pane then receives a separate RotY addition in its spawn block.
+    const yawUnits = [-908.06, -638.521, -389.689, -130.844, 130.844, 389.689, 638.521, 908.06];
+    const yawDegrees = (yawUnits[spawnIndex] || 0) * 360 / 4096;
+    return { offset: [0, 2.35, 0], rotation: [0, yawDegrees, 0] };
   }
   return { offset: [0, 0, 0], rotation: [0, 0, 0] };
 }
@@ -345,14 +369,14 @@ export function resolveEntryModelSelection(AL, q, A, options = {}) {
   const rootPath = new Set([`${q.n}|${(q.params||[]).map(x=>x?.v??'?').join(',')}`]);
   const resolveSpawnLayer = (ownerName, ownerParams, depth, parentOffset = [0,0,0], parentRotation = [0,0,0], path = rootPath) => {
     if (depth >= MAX_SPAWN_DEPTH || spawnedModels.length >= MAX_SPAWNED_VISUALS) return;
-    for (const detail of spawnRecords(ownerName)) {
+    for (const [spawnIndex, detail] of spawnRecords(ownerName).entries()) {
       if (spawnedModels.length >= MAX_SPAWNED_VISUALS) break;
       const childName = detail?.name;
       if (!childName || skipSpawnClass(childName)) continue;
       const spawnState = conditionState(detail.conditions || [], ownerParams, opts);
       if (spawnState === false) continue;
       const params = childParams(detail, ownerParams);
-      const scripted = entryChildTransform(ownerName, childName, detail);
+      const scripted = entryChildTransform(ownerName, childName, detail, spawnIndex);
       const offset = addOffset(addOffset(parentOffset, asOffset(detail.offset)), scripted.offset);
       const rotation = addOffset(parentRotation, scripted.rotation || [0,0,0]);
       const child = resolveBase(AL, { n: childName, params }, A, dv, opts);

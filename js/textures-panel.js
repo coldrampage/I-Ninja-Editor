@@ -1,7 +1,7 @@
 // Textures panel: browse a level wad's textures, export one as PNG, replace it with your own image, or add a brand-new texture.
 // Edits are stored in the project as base64 TGA (your pixels only) under project.textures[wad].ops and applied by "build patched .vol".
-import { listTextures, listMaterialResources, encodeTga, isPow2 } from './texture-tools.js?v=step146-strat-appearance-preview';
-import { parseTga, setTexOverride, clearTexOverrides, setTexMode, clearTexModes } from './vol-core.js?v=step146-strat-appearance-preview';
+import { listTextures, listMaterialResources, encodeTga, MAX_DIM, importedTextureDimensions } from './texture-tools.js?v=step216-bundle-textures-1024';
+import { parseTga, setTexOverride, clearTexOverrides, setTexMode, clearTexModes } from './vol-core.js?v=step216-bundle-textures-1024';
 
 export function installTexturePanel({ Viewer, getProject, getWad, onChange = () => {} }) {
   const $ = id => document.getElementById(id);
@@ -10,8 +10,9 @@ export function installTexturePanel({ Viewer, getProject, getWad, onChange = () 
   panel.style.cssText = 'position:fixed;left:262px;bottom:10px;width:560px;max-height:80vh;overflow:auto;background:#1b1e24f2;border:1px solid #444;padding:6px;display:none;z-index:21;font-size:12px';
   panel.innerHTML = '<b>Textures</b> <span class=h>replace or add images; inspect animated and layered material wrappers</span> <button id=tx_x style=float:right>x</button><br>'
     + '<select id=tx_w style="width:100%"></select>'
-    + '<div style="margin:4px 0"><label title="Resample your image to the size of the texture it replaces. Safest: the model\'s UVs and the file layout stay exactly as in the original."><input type=checkbox id=tx_keep checked> replace at the original size</label> '
+    + '<div style="margin:4px 0"><label title="Checked: preserve the existing texture dimensions. Unchecked: use the uploaded image\'s nearest power-of-two dimensions, up to 1024×1024. Unchecking this uses the uploaded image\'s dimensions, capped at 1024×1024."><input type=checkbox id=tx_keep checked> replace at the original size</label> '
     + '<select id=tx_mode title="palette = 8-bit, up to 256 colours, like the game\'s own textures. truecolour = 32-bit, 4x bigger."><option value=palette>256-colour palette<option value=truecolour>32-bit truecolour</select></div>'
+    + '<div class=h style="margin:2px 0 5px">Replacement/addition imports: power-of-two dimensions up to ' + MAX_DIM + '×' + MAX_DIM + '. 1024×1024 is the recommended maximum for stable use; larger sizes are experimental and produced inconsistent results/crashes in runtime testing.</div>'
     + '<div style="margin:4px 0"><label title="How the editor draws the selected texture. The game decides this itself and it is not stored where the editor can read it, so set it to match what you see in game. Display only: nothing is written to the game files."><b>display as</b> <select id=tx_disp disabled><option value=auto>auto<option value=opaque>opaque<option value=blend>translucent<option value=additive>additive (black = see-through)<option value=cutout>cutout (alpha)<option value=keyblack>cutout (black = transparent)</select></label> '
     + '<label title="List only textures without alpha that are at least 40% near-black: the usual smoke, glow and light-ray candidates"><input type=checkbox id=tx_blk> black-background candidates</label></div>'
     + '<div id=tx_grid style="display:flex;flex-wrap:wrap;gap:4px;max-height:260px;overflow:auto;border:1px solid #333;padding:3px"></div>'
@@ -156,8 +157,7 @@ export function installTexturePanel({ Viewer, getProject, getWad, onChange = () 
   }
   async function readImage(file, w, h) {
     const bmp = await createImageBitmap(file);
-    let tw = w, th = h;
-    if (!tw) { const near = n => { let p = 4; while (p * 2 <= n && p < 512) p *= 2; return (n - p) < (p * 2 - n) ? p : Math.min(512, p * 2); }; tw = isPow2(bmp.width) ? bmp.width : near(bmp.width); th = isPow2(bmp.height) ? bmp.height : near(bmp.height); tw = Math.min(512, Math.max(4, tw)); th = Math.min(512, Math.max(4, th)); }
+    const { w: tw, h: th } = importedTextureDimensions(bmp.width, bmp.height, w, h);
     const c = document.createElement('canvas'); c.width = tw; c.height = th;
     const x = c.getContext('2d', { willReadFrequently: true }); x.imageSmoothingQuality = 'high'; x.drawImage(bmp, 0, 0, tw, th);
     return { w: tw, h: th, rgba: new Uint8Array(x.getImageData(0, 0, tw, th).data), from: bmp.width + 'x' + bmp.height };

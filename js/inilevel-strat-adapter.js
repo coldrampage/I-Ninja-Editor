@@ -1,7 +1,7 @@
 // Adapter from Blender .inilevel world geometry to the editor's proven
 // native .LCS STRAT-model path. The mesh is converted to one local-space
 // .inimodel bundle and instantiated through Strat_SetModel / Strat_SetModelCollide.
-import {bytesToBase64, crc32} from './custom-models.js?v=step146-strat-appearance-preview';
+import {bytesToBase64, crc32} from './custom-models.js?v=step216-bundle-textures-1024';
 
 const te = new TextEncoder();
 

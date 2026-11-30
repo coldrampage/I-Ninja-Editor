@@ -2,17 +2,18 @@
 // Parser, editor, assembler, and viewer APIs are imported directly.
 import {
   parseVol, readWad, r2, siWad, instances, fixups
-} from './vol-core.js?v=step146-strat-appearance-preview';
-import { EC } from './editor-core.js?v=step146-strat-appearance-preview';
-import { IA } from './strat-assembler.js';
-import { Viewer, setTriggerOverlayRender, setPathOverlayRender } from './viewer.js?v=step146-strat-appearance-preview';
-import { installModelEditor } from './models-panel.js?v=step146-strat-appearance-preview';
-import { installLevelModelPanel } from './level-models.js?v=step146-strat-appearance-preview';
+} from './vol-core.js?v=step216-bundle-textures-1024';
+import { EC } from './editor-core.js?v=step216-bundle-textures-1024';
+import { IA } from './strat-assembler.js?v=step216-bundle-textures-1024';
+import { Viewer, setTriggerOverlayRender, setPathOverlayRender } from './viewer.js?v=step216-bundle-textures-1024';
+import { installModelEditor } from './models-panel.js?v=step173-sky-preview';
+import { installLevelModelPanel } from './level-models.js?v=step178-paired-sky-donor';
 import { installScriptEditor } from './script-editor.js';
-import { installTexturePanel } from './textures-panel.js?v=step146-strat-appearance-preview';
+import { installTexturePanel } from './textures-panel.js?v=step216-bundle-textures-1024';
 import { installTintUi } from './class-tint.js';
-import { installProjectManager } from './project-manager.js?v=step146-strat-appearance-preview';
-import { installEntityEditor } from './entity-editor.js?v=step146-strat-appearance-preview';
+import { installPlayableCharacterPanel, discoverPlayableCharacterTargets, patchPlayableCharacterWad, DEFAULT_PLAYABLE_CHARACTER } from './playable-character.js?v=step223-native-npc-eyeball-retarget';
+import { installProjectManager } from './project-manager.js?v=step183-single-mesh-readback';
+import { installEntityEditor } from './entity-editor.js?v=step216-bundle-textures-1024';
 import { installPrefabManager } from './prefabs.js?v=step39-enemy-generator-links';
 
 // Shared viewer state is accessed only through the imported Viewer API. No viewer
@@ -21,7 +22,7 @@ import { installPrefabManager } from './prefabs.js?v=step39-enemy-generator-link
 
 // ---- editor UI: edits live in a project (json); the game files are never modified, a patched copy is built on demand
 (()=>{
-let PRJ={app:'ininja-editor',v:1,vol:null,wads:{},prefabs:[],levelModels:[]},volName='vol',AVLS={},WC={},inR=0;
+let PRJ={app:'ininja-editor',v:1,vol:null,wads:{},prefabs:[],levelModels:[],playerCharacter:{...DEFAULT_PLAYABLE_CHARACTER}},volName='vol',AVLS={},WC={},inR=0;
 // Full .avl archives are a RAM-only working cache. Keep it bounded; individual
 // PCA streams needed for a build are copied into a short-lived build-local map.
 const AVL_CACHE_LIMIT=192*1024*1024;let avlCacheBytes=0,avlClock=0;
@@ -34,7 +35,7 @@ let resetModelCaches=()=>{},buildScriptWadsFp=()=>({}),edUpdate=()=>{},rec=()=>n
 // project/prefab controls; prefabs.js attaches its own handlers after insertion.
 globalThis.addEventListener('pagehide',clearAvlCache,{once:true});
 const ui=document.createElement('div');ui.id='ed';
-ui.innerHTML='<hr><b>Editor</b> <span class=h>edits go in a project file; game files are never touched</span><details style="margin:3px 0"><summary class=h>current scope</summary><div class=h><b>Rotation:</b> yaw, pitch and roll are editable. Yaw turns about world up; pitch (local X) and roll (local Z) are applied on top of the original orientation and shown as changes from it.<br><b>No LCM edits:</b> only .LCS strat data can be edited. The project format is per-wad, so LCM edits can slot in later.</div></details><div style="margin:3px 0"><button id=ed_open>open project</button> <button id=ed_save>save project</button> <button id=ed_patch>build patched .vol</button> <button id=ed_md>models</button> <button id=ed_tx>textures</button> <button id=ed_stb>copier self-test</button></div><input type=file id=ed_pf style=display:none accept=.json><div id=ed_sum class=h></div><div id=ed_rm class=h></div><div id=ed_sel class=h>click an entity to edit it</div>'
+ui.innerHTML='<hr><b>Editor</b> <span class=h>edits go in a project file; game files are never touched</span><details style="margin:3px 0"><summary class=h>current scope</summary><div class=h><b>Rotation:</b> yaw, pitch and roll are editable. Yaw turns about world up; pitch (local X) and roll (local Z) are applied on top of the original orientation and shown as changes from it.<br><b>No LCM edits:</b> only .LCS strat data can be edited. The project format is per-wad, so LCM edits can slot in later.</div></details><div style="margin:3px 0"><button id=ed_open>open project</button> <button id=ed_save>save project</button> <button id=ed_patch>build patched .vol</button> <button id=ed_md>models</button> <button id=ed_tx>textures</button> <button id=ed_stb>copier self-test</button> <button id=ed_pc>Playable character</button></div><input type=file id=ed_pf style=display:none accept=.json><div id=ed_sum class=h></div><div id=ed_rm class=h></div><div id=ed_sel class=h>click an entity to edit it</div><div id=ed_pc_panel style="display:none;max-height:520px;overflow:auto;margin:5px 0;padding:7px;border:1px solid #45515e;border-radius:5px;background:#10161d"></div>'
   +'<div style="margin-top:4px"><span class=h>add prefab to</span> <select id=ed_lv style="max-width:90px"></select> <select id=ed_cl style="max-width:170px"></select> <button id=ed_add>add</button><br><label class=h title="A spawner links to the objects it spawns. Tick this to copy those objects too, as separate objects that link to each other, so the copy spawns its own set."><input type=checkbox id=ed_deep> also copy the objects it links to</label></div>'
   +'<details id=ed_fav_panel style="margin-top:5px"><summary class=h>Prefab favourites <span id=ed_fav_count>(0)</span></summary>'
   +'<div class=h>Project-wide library. Source .vol/.avl archives are accessed on demand from the game folder.</div>'
@@ -249,6 +250,8 @@ const oi=Viewer.inspect;Viewer.inspect=q=>{oi(q);edUpdate()};
 // Install the separate Models feature after shared project services are ready.
 const modelEditor=installModelEditor({Viewer,THREE:globalThis.THREE,EC,getProject:()=>PRJ,getWad,wadOf,summary});
 resetModelCaches=modelEditor.resetCaches;
+// Playable-character options are persisted with the project and applied by Build patched .vol.
+const playableCharacterPanel=installPlayableCharacterPanel({Viewer,getProject:()=>PRJ,setProject:j=>{PRJ=j},loadedVols,getWad});
 
 // Prefab discovery, dependency checks, deep linked-object copying and cross-level
 // movement live in their own module. Entity callbacks are closures because the
@@ -276,7 +279,7 @@ buildScriptWadsFp=installScriptEditor({Viewer,IA,EC,getWad,wadOf,isVol,volOf,get
 const texturePanel=installTexturePanel({Viewer,getProject:()=>PRJ,getWad,onChange:()=>{resetModelCaches();try{Viewer.refresh()}catch(e){console.error(e)}}});
 const levelModelPanel=installLevelModelPanel({Viewer,THREE:globalThis.THREE,getProject:()=>PRJ,setProject:j=>{PRJ=j}});
 levelModelPanel.syncFromProject();
-const projectManager=installProjectManager({Viewer,EC,IA,getProject:()=>PRJ,setProject:j=>{PRJ=j},isVol,getWad,volOf,getVolName:()=>volName,loadedVols,buildScriptWadsFp,sndPlan,avlLoad,avlOk,vbase,getAvl:v=>AVLS[vbase(v)],sourceClass:prefabManager.sourceClass,unzero,onProjectLoaded:()=>{prefabManager.renderFavorites(false);texturePanel.syncAll();levelModelPanel.syncFromProject()}});
+const projectManager=installProjectManager({Viewer,EC,IA,getProject:()=>PRJ,setProject:j=>{PRJ=j},isVol,getWad,volOf,getVolName:()=>volName,loadedVols,buildScriptWadsFp,sndPlan,avlLoad,avlOk,vbase,getAvl:v=>AVLS[vbase(v)],sourceClass:prefabManager.sourceClass,unzero,playableCharacter:{discoverTargets:config=>discoverPlayableCharacterTargets({Viewer,getWad,config}),patchWad:args=>patchPlayableCharacterWad({...args,getWad,EC})},onProjectLoaded:()=>{prefabManager.renderFavorites(false);texturePanel.syncAll();levelModelPanel.syncFromProject();playableCharacterPanel.syncFromProject()}});
 
 const entityEditor=installEntityEditor({
   Viewer,EC,getProject:()=>PRJ,wadOf,getWad,WS,base,put,unzero,srcEnt,
@@ -290,7 +293,7 @@ const tintUi=installTintUi({Viewer,getProject:()=>PRJ,getWad,wadOf,rec:q=>rec(q)
 const oeu=edUpdate;edUpdate=function(){oeu();try{prefabManager.injectMoveControl()}catch(e){console.error(e)}try{tintUi.inject()}catch(e){console.error(e)}};
 edUpdate();
 // objects added from another level take their script info from the object they were copied from
-const oscr=Viewer.scr;Viewer.scr=function(e){const x=oscr(e);if(x||!e.added||!Viewer.SCR)return x;const w=wadOf(e.L),a=w&&((PRJ.wads[w]||{}).adds||[])[e.added-1];if(!a)return null;const L2=lvOf(a.from.w);if(typeof Viewer.analyseLevel==='function')Viewer.analyseLevel(L2);const y=Viewer.SCR.levels[L2]&&Viewer.SCR.levels[L2][a.from.i];if(!y)return null;const c=Viewer.SCR.classes[y.k];return c?{c,r:y.r,l:y.l}:null};
+const oscr=Viewer.scr;Viewer.scr=function(e){const x=oscr(e);if(x||!e.added||!Viewer.SCR)return x;const w=wadOf(e.L),a=w&&((PRJ.wads[w]||{}).adds||[])[e.added-1];if(!a)return null;const L2=lvOf(a.from.w);if(typeof Viewer.analyseLevel==='function')Viewer.analyseLevel(L2);const y=Viewer.SCR.levels[L2]&&Viewer.SCR.levels[L2][a.from.i];if(!y)return null;const c=Viewer.SCR.classes[y.k];return c?{c,r:y.r,l:y.l,w:a.from.w}:null};
 
 })();
 

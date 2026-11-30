@@ -1,7 +1,7 @@
 // Stage 2: append Blender .inilevel render resources and merge native collision into a retail LCM.
 // Imported render resources and separate tagged collision geometry are merged into a native LCM.
 // The global collision KD tree is rebuilt whenever the bundle contributes collision triangles.
-import {fixups, parseLcm, parseColl} from './vol-core.js?v=step146-strat-appearance-preview';
+import {fixups, parseLcm, parseColl} from './vol-core.js?v=step216-bundle-textures-1024';
 
 const TEXT_ENCODER = new TextEncoder();
 const u32 = (d, o) => d.getUint32(o, true);

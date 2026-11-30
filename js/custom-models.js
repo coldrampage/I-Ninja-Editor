@@ -6,6 +6,8 @@ const MAX_ENTRY_BYTES = 64 * 1024 * 1024;
 const MAX_ENTRIES = 1024;
 const MAX_MESHES = 128;
 const MAX_MATERIALS = 128;
+// Keep Blender bundle imports aligned with the user-confirmed 1024x1024 safe cap.
+const MAX_TEXTURE_DIMENSION = 1024;
 const te = new TextDecoder('utf-8', {fatal: true});
 
 function asBytes(input) {
@@ -66,12 +68,12 @@ function unzipStored(input) {
   return entries;
 }
 
-function pow2(n) { return n >= 4 && n <= 512 && (n & (n - 1)) === 0; }
+function pow2(n) { return n >= 4 && n <= MAX_TEXTURE_DIMENSION && (n & (n - 1)) === 0; }
 
 function validateTga(bytes, name) {
   if (!(bytes instanceof Uint8Array) || bytes.length < 18) throw new Error('texture ' + name + ' is not a TGA');
   const w = bytes[12] | bytes[13] << 8, h = bytes[14] | bytes[15] << 8, type = bytes[2];
-  if (!pow2(w) || !pow2(h)) throw new Error('texture ' + name + ' must be 4–512 pixels and power-of-two');
+  if (!pow2(w) || !pow2(h)) throw new Error('texture ' + name + ' must be 4–' + MAX_TEXTURE_DIMENSION + ' pixels and power-of-two');
   if (!((type === 2 && bytes[16] === 32) || (type === 1 && bytes[1] === 1 && bytes[16] === 8))) {
     throw new Error('texture ' + name + ' must be 32-bit truecolour or 8-bit paletted TGA');
   }

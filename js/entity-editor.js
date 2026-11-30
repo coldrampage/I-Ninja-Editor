@@ -1,6 +1,7 @@
 import { installTriggerEditor } from './trigger-editor.js?v=step16-cylinder-resize';
-import { installPathEditor } from './path-editor.js?v=step146-strat-appearance-preview';
+import { installPathEditor } from './path-editor.js?v=step216-bundle-textures-1024';
 import { decodeXboxAdpcm, encodeXboxAdpcm } from './audio-preview.js?v=step38-music-preview-replacement';
+import { IA } from './strat-assembler.js?v=step216-bundle-textures-1024';
 // Entity inspector, transforms, register editing, link reassignment and entity copy/paste.
 // All application state and cross-feature operations are injected by the coordinator.
 export function installEntityEditor({
@@ -15,6 +16,7 @@ export function installEntityEditor({
   let regOpen = false;
   const dataCtxCache = new WeakMap();
   const previewCache = new Map();
+  const scriptModelCache = new WeakMap();
   const previewCacheLimit = 64 * 1024 * 1024;
   let previewCacheBytes = 0;
   let previewAudio = { context: null, source: null, button: null, buffer: null, offset: 0, startedAt: 0, playing: false, request: 0 };
@@ -499,6 +501,201 @@ export function installEntityEditor({
     setPos(R, [p[0] + dx, p[1] + dy, p[2] + dz]);
   };
 
+  const SCRIPT_MODEL_NATIVES = {
+    Strat_SetModel: 'model', Strat_SetModelEx: 'model',
+    Strat_SetAttachModel: 'attachment', Strat_SetShadowModel: 'shadow'
+  };
+  const SCRIPT_SOUND_NATIVES = new Set(['Sound_Play', 'Sound_PlayVol', 'Sound_Stop', 'Sound_SetVolume']);
+  const scriptHex = n => '0x' + (Number(n) >>> 0).toString(16);
+  // Native RGB channels may be emitted as signed ri8 immediates. Interpret
+  // their bit pattern as an unsigned colour channel for the picker.
+  const scriptRgbByte = value => { const n = Number(value); return Number.isFinite(n) ? ((Math.trunc(n) % 256) + 256) % 256 : 0; };
+  const scriptAttr = value => Viewer.esc(String(value ?? '')).replace(/"/g, '&quot;');
+  function scriptSourceWad(R, SI) { return SI && SI.w || R.w || (Viewer.sel && wadOf(Viewer.sel.L)) || null; }
+  function scriptModelsFor(w) {
+    const g = getWad(w); if (!g || !g.A || !g.B) return [];
+    let rows = scriptModelCache.get(g); if (rows) return rows;
+    try {
+      rows = (EC.parseModels(g.A, g.B).modelGroups || []).filter(x =>
+        x && Number.isInteger(x.descriptor) && Array.isArray(x.parts) && x.parts.length &&
+        !x.suppressed && ['model', 'attachment', 'shadow'].includes(x.kind));
+    } catch (_) { rows = []; }
+    scriptModelCache.set(g, rows); return rows;
+  }
+  function scriptLiteralInfo(source, type, value) {
+    if (!source || source.relocated) return null;
+    if (source.kind === 'rf8' && type === 'f') return { kind: 'float', value: Number(value) };
+    if (source.kind === 'ri32' && type === 'f') return { kind: 'float', value: Number(value) };
+    if (source.kind === 'ri32' && type === 'a') return { kind: 'angle', value: angleFromBits(value) };
+    if ((source.kind === 'ri32' || source.kind === 'ri8') && type === 'b') return { kind: 'bool', value: !!Number(value) };
+    if ((source.kind === 'ri32' || source.kind === 'ri8') && type === 'i') return { kind: 'int', value: Number(value) };
+    return null;
+  }
+  function scriptCurrentLiteralValue(w, arg, cache) {
+    const source = arg && arg.source; if (!source || !w) return arg && arg.value;
+    const g = getWad(w); if (!g || !g.A || !g.B) return arg.value;
+    try {
+      if (!cache.context) cache.context = IA.wadCtx(g.A, g.B);
+      const c = cache.context, found = IA.blockOf(c, source.off); if (!found) return arg.value;
+      const [p, n] = found, saved = getProject().scripts && getProject().scripts[w] && getProject().scripts[w].blocks && getProject().scripts[w].blocks[scriptHex(p)];
+      if (saved === undefined) return arg.value;
+      let block = cache.blocks.get(p);
+      if (!block) {
+        const decoded = IA.decodeBlock(g.A, p, n, c.rel), indexByOff = new Map(decoded.ins.map((ins, i) => [ins.off, i]));
+        const assembled = IA.assembleBlock(saved), parsed = IA.parseBlockText(saved), items = parsed.items.filter(x => x.ln);
+        block = { indexByOff, assembled, items, originalCount: decoded.ins.length }; cache.blocks.set(p, block);
+      }
+      const index = block.indexByOff.get(source.off);
+      if (index === undefined || index >= block.items.length || block.assembled.insnOffs[index] !== source.off) return arg.value;
+      const token = block.items[index].ln.ops[1];
+      if (source.relocated) { const match = /^&A\[(0x[\da-f]+|\d+)\]$/i.exec(token || ''); return match ? Number(match[1]) : arg.value; }
+      if (source.kind === 'rf8') { const number = Number(token); return Number.isFinite(number) ? number : arg.value; }
+      const raw = Number(token); if (!Number.isFinite(raw)) return arg.value;
+      if (arg.type === 'f') return floatFromBits(raw >>> 0);
+      return source.kind === 'ri8' ? Math.trunc(raw) : (raw >>> 0);
+    } catch (_) { return arg.value; }
+  }
+  function scriptParameterRows(R, SI) {
+    const calls = SI && SI.c && Array.isArray(SI.c.parameters) ? SI.c.parameters : [];
+    if (!calls.length) return '';
+    const w = scriptSourceWad(R, SI), ctx = dataContext(w), sounds = ctx ? ctx.sounds : [], models = scriptModelsFor(w), valueCache = { context: null, blocks: new Map() };
+    let editableCount = 0;
+    const panels = [];
+    for (const call of calls) {
+      const args = call.args || [], currentArgs = args.map(a => ({ ...a, value: scriptCurrentLiteralValue(w, a, valueCache) })), controls = [], modelKind = SCRIPT_MODEL_NATIVES[call.native];
+      const used = new Set();
+      const directPointer = arg => arg && arg.valueKind === 'p' && arg.source && arg.source.kind === 'ri32' && arg.source.relocated && Number.isInteger(arg.value);
+      if ((call.native === 'Color_PackRGB' || call.native === 'Strat_SetColor') && args.length >= 3 && currentArgs.slice(0, 3).every(a => a && a.valueKind === 'i' && scriptLiteralInfo(a.source, 'i', a.value))) {
+        const rgb = currentArgs.slice(0, 3).map(a => scriptRgbByte(a.value));
+        const colourLabel = call.native === 'Color_PackRGB' ? 'packed RGB colour' : 'RGB colour';
+        controls.push('<div class=reglink><span class=h>' + colourLabel + '</span> <input type=color data-script-rgb="' + call.call + '" value="#' + rgb.map(x => x.toString(16).padStart(2, '0')).join('') + '"> <span class=h>R, G and B constants</span></div>');
+        args.slice(0, 3).forEach(a => used.add(a.index)); editableCount += 3;
+      }
+      if (modelKind && directPointer(currentArgs[0])) {
+        const current = currentArgs[0].value, choices = [];
+        for (const group of models.filter(x => x.kind === modelKind)) {
+          const refs = [...(group.entryRefs || []), ...(group.handlerRefs || []), ...(group.collMeshRefs || [])];
+          for (const ref of refs) if (Number.isInteger(ref.table) && ref.table >= 0 && ref.table + 4 <= (getWad(w) && getWad(w).A ? getWad(w).A.length : 0) && !choices.some(x => x.value === ref.table)) choices.push({ value: ref.table, group });
+        }
+        // A model table pointer is already the selected resource address. Do
+        // not dereference it while rendering the dropdown: some valid table
+        // entries are not 4-byte descriptor records, and that can throw an
+        // out-of-bounds DataView error before the user makes an edit.
+        const currentChoice = choices.find(x => x.value === current) || null;
+        const found = !!currentChoice;
+        const opts = (found ? '' : '<option value="' + current + '" selected>current ' + scriptHex(current) + ' · unresolved model reference</option>') + choices.map(x => '<option value="' + x.value + '"' + (x.value === current ? ' selected' : '') + '>' + scriptAttr(x.group.displayName || x.group.name || modelKind) + ' · ' + x.group.parts.length + ' part(s) · ' + scriptHex(x.value) + '</option>').join('');
+        controls.push('<div class=reglink><span class=h>model reference</span> <select data-script-param="' + call.call + ':0" data-script-param-kind="pointer" style="max-width:290px">' + opts + '</select></div>');
+        used.add(0); editableCount++;
+      }
+      if (SCRIPT_SOUND_NATIVES.has(call.native) && directPointer(currentArgs[0])) {
+        const current = currentArgs[0].value, found = sounds.some(x => x.off === current);
+        const opts = (found ? '' : '<option value="' + current + '" selected>current ' + scriptHex(current) + ' · unresolved sound</option>') + sounds.map(x => '<option value="' + x.off + '" data-bank-off="' + x.bankOff + '"' + (x.off === current ? ' selected' : '') + '>' + scriptAttr(x.name) + ' · ' + x.kind + '</option>').join('');
+        controls.push('<div class=reglink><span class=h>sound</span> <select data-script-param="' + call.call + ':0" data-script-param-kind="sound" style="max-width:240px">' + opts + '</select> <button type=button data-sound-preview data-script-sound-preview="1" data-sound-wad="' + scriptAttr(w) + '" data-sound-bank-off="' + ((sounds.find(x => x.off === current) || {}).bankOff ?? '') + '" title="Preview sound"' + (!sounds.some(x => x.off === current) ? ' disabled' : '') + '>▶</button></div>');
+        used.add(0); editableCount++;
+      }
+      for (const arg of currentArgs) {
+        if (used.has(arg.index)) continue;
+        const info = scriptLiteralInfo(arg.source, arg.type, arg.value);
+        if (!info) continue;
+        const key = call.call + ':' + arg.index, label = scriptAttr(arg.name || ('arg' + arg.index));
+        if (info.kind === 'bool') {
+          controls.push('<div class=reglink><span class=h>' + label + '</span> <label><input type=checkbox data-script-param="' + key + '" data-script-param-kind="bool"' + (info.value ? ' checked' : '') + '> ' + (info.value ? 'true' : 'false') + '</label></div>');
+        } else {
+          const step = info.kind === 'int' ? '1' : (info.kind === 'angle' ? '0.1' : (arg.source.kind === 'rf8' ? '0.125' : '0.01'));
+          const compactRange = arg.source.kind === 'rf8' ? ' min="-16" max="15.875"' : '';
+          const shown = info.kind === 'angle' ? +info.value.toFixed(3) : (Number.isFinite(info.value) ? +info.value.toPrecision(7) : 0);
+          controls.push('<div class=reglink><span class=h>' + label + '</span> <input type=number data-script-param="' + key + '" data-script-param-kind="' + info.kind + '" value="' + shown + '" step="' + step + '"' + compactRange + ' style="width:105px"></div>');
+        }
+        editableCount++;
+      }
+      if (controls.length) {
+        const handler = (SI.c.handlers || []).find(x => x.id === call.scope), sub = (SI.c.subs || []).find(x => x.id === call.scope);
+        const place = call.scope === 'entry' ? 'entry' : handler ? handler.on + ' · ' + call.scope : sub ? sub.on + ' · ' + call.scope : call.scope;
+        panels.push('<details><summary>' + scriptAttr(call.native) + ' · ' + scriptAttr(place) + ' · ' + scriptHex(call.call) + '</summary>' + controls.join('') + '</details>');
+      }
+    }
+    if (!panels.length) return '';
+    return '<details class=scriptparams><summary>script parameters · ' + editableCount + ' editable literal(s)</summary><div class=h>These controls edit literal constants in this class script and therefore affect every instance using it. Values calculated at runtime or supplied by registers remain in the bytecode editor.</div>' + panels.join('') + '</details>';
+  }
+  function scriptSourceBlock(w, source) {
+    const g = getWad(w); if (!g || !g.A || !g.B) throw new Error('The script source volume ' + w + ' is not loaded');
+    const c = IA.wadCtx(g.A, g.B), found = IA.blockOf(c, source.off);
+    if (!found) throw new Error('The literal instruction is outside the script code blocks');
+    const [p, n] = found, decoded = IA.decodeBlock(g.A, p, n, c.rel);
+    if (decoded.errs.length) throw new Error(decoded.errs[0]);
+    const index = decoded.ins.findIndex(i => i.off === source.off);
+    if (index < 0) throw new Error('The literal instruction is no longer in the source block');
+    const saved = getProject().scripts && getProject().scripts[w] && getProject().scripts[w].blocks && getProject().scripts[w].blocks[scriptHex(p)];
+    const text = saved === undefined ? IA.fmtBlock(g.A, p, n, c.rel, null, IA.extTargets(c)) : saved;
+    const parsed = IA.parseBlockText(text), items = parsed.items.filter(x => x.ln), assembled = IA.assembleBlock(text);
+    if (!items[index] || assembled.insnOffs[index] !== source.off) throw new Error('This script block has a structural bytecode edit; use the Scripts bytecode editor for this block first');
+    return { g, c, p, n, index, text, lines: text.split(/\r?\n/), item: items[index] };
+  }
+  function scriptLiteralToken(source, type, kind, value) {
+    if (source.kind === 'ri8') {
+      if (kind === 'float' || kind === 'angle') throw new Error('This compact immediate cannot safely encode this value type');
+      const n = Math.round(Number(value));
+      if (kind === 'rgb') { if (!Number.isFinite(n) || n < 0 || n > 255) throw new Error('RGB channels must be between 0 and 255'); return String(n > 127 ? n - 256 : n); }
+      if (!Number.isFinite(n) || n < -128 || n > 127) throw new Error('8-bit immediate must be between -128 and 127'); return String(n);
+    }
+    if (source.kind === 'rf8') {
+      const n = Number(value), raw = Math.round(n * 8);
+      if (!Number.isFinite(n) || Math.abs(raw - n * 8) > 1e-6 || raw < -128 || raw > 127) throw new Error('This float immediate must be a multiple of 0.125 between -16 and 15.875');
+      return String(raw / 8);
+    }
+    if (source.kind !== 'ri32') throw new Error('Unsupported literal instruction type');
+    let raw;
+    if (kind === 'pointer') {
+      const n = Number(value); if (!Number.isInteger(n) || n < 1) throw new Error('Choose a valid resource/model offset');
+      return '&A[' + scriptHex(n) + ']';
+    }
+    if (kind === 'float') raw = floatToBits(Number(value));
+    else if (kind === 'angle') raw = angleToBits(value);
+    else if (kind === 'bool') raw = value ? 1 : 0;
+    else if (kind === 'rgb') { const n = Math.round(Number(value)); if (!Number.isFinite(n) || n < 0 || n > 255) throw new Error('RGB channels must be between 0 and 255'); raw = n; }
+    else {
+      const n = Number(value); if (!Number.isFinite(n) || !Number.isInteger(n) || n < -2147483648 || n > 0xffffffff) throw new Error('Value must be a 32-bit integer'); raw = n >>> 0;
+    }
+    return '0x' + (raw >>> 0).toString(16).padStart(8, '0');
+  }
+  function applyScriptParameterEdits(R, SI, requested) {
+    const w = scriptSourceWad(R, SI); if (!w) throw new Error('Could not resolve the source volume for this script');
+    const blocks = new Map();
+    for (const item of requested) {
+      const { source, type, kind, value, call, argIndex } = item;
+      if (!source || (kind === 'pointer' ? !source.relocated : source.relocated)) throw new Error('This parameter is not a direct editable literal');
+      const block = scriptSourceBlock(w, source), key = block.p;
+      let group = blocks.get(key); if (!group) { group = { ...block, changes: [] }; blocks.set(key, group); }
+      const token = scriptLiteralToken(source, type, kind, value);
+      group.changes.push({ ...item, token, line: block.item });
+    }
+    const edits = new Map();
+    for (const [p, group] of blocks) {
+      for (const change of group.changes) {
+        // Every supported direct literal is the second operand of a mov/fmov.
+        const expected = change.source.kind === 'rf8' ? 'fmov' : 'mov';
+        if (change.line.ln.mn !== expected) throw new Error('The source instruction is not a supported literal load');
+        const item = change.line, ln = item.ln;
+        if (ln.ops.length !== 2) throw new Error('Unexpected literal instruction operand count');
+        ln.ops[1] = change.token;
+        const raw = group.lines[item.li] || '', commentAt = raw.indexOf(';'), comment = commentAt >= 0 ? raw.slice(commentAt) : '', indent = (/^\s*/.exec(raw) || [''])[0];
+        const notes = Object.entries(ln.notes || {}).map(([k, v]) => '{' + k + '=' + v + '}').join('');
+        group.lines[item.li] = indent + ln.mn.padEnd(13) + ' ' + ln.ops.join(', ') + notes + (comment ? ' ' + comment : '');
+      }
+      const nextText = group.lines.join('\n');
+      const assembled = IA.assembleBlock(nextText);
+      if (assembled.insnOffs.length !== IA.decodeBlock(group.g.A, group.p, group.n, group.c.rel).ins.length) throw new Error('Literal edit changed the number of instructions');
+      edits.set(p, nextText);
+    }
+    const first = blocks.values().next().value, linked = IA.relink(first.g.A, first.g.B, edits), verified = IA.verify(first.c, linked.A, linked.B, linked.info.relocs, new Set(edits.keys()));
+    if (!verified || !Array.isArray(verified.bad) || verified.bad.length) throw new Error('Script bytecode verification failed: ' + ((verified && verified.bad || []).slice(0, 3).join('; ') || 'unknown verification error'));
+    const project = getProject(); project.scripts = project.scripts || {}; const script = project.scripts[w] = project.scripts[w] || { blocks: {} }; script.blocks = script.blocks || {};
+    for (const [p, text] of edits) script.blocks[scriptHex(p)] = text;
+    // Update this live analysis so the inspector immediately reflects the newly saved values.
+    for (const item of requested) { const arg = item.call.args.find(x => x.index === item.argIndex); if (arg) { arg.value = item.kind === 'pointer' ? Number(item.value) : item.kind === 'float' ? Number(item.value) : item.kind === 'angle' ? angleToBits(item.value) : item.kind === 'bool' ? (item.value ? 1 : 0) : Number(item.value); } }
+    return 'saved ' + requested.length + ' script literal edit(s) to the project';
+  }
+
   function update() {
     stopPreview();
     pruneUnusedAudioAssets();
@@ -727,7 +924,8 @@ export function installEntityEditor({
     S.innerHTML = '<b style="color:' + Viewer.col(e.n) + '">' + Viewer.esc(e.n) + '</b> <span class=h>' + Viewer.sel.L + ' #' + e.i + (e.added ? ' (new, copy of #' + R.add.from.i + ')' : '') + '</span><br>X ' + f('ed_x', e.p[0], .5) + ' Y ' + f('ed_y', e.p[1], .5) + ' Z ' + f('ed_z', e.p[2], .5) + '<br>yaw ' + f('ed_w', +(e.r / 4096 * 360).toFixed(1), 5) + '&deg;<br>pitch ' + f('ed_pt', +(((R.add || R.m).dp || 0) / 4096 * 360).toFixed(1), 5) + '&deg; roll ' + f('ed_rl', +(((R.add || R.m).dr || 0) / 4096 * 360).toFixed(1), 5) + '&deg; <span class=h>(change from original)</span><br>step <input type=number id=ed_st value=' + (S.dataset.st || 1) + ' style="width:48px"><br>'
       + ['-X', '+X', '-Y', '+Y', '-Z', '+Z'].map(t => '<button data-n="' + t + '">' + t + '</button>').join('') + ' <button data-n="L">&#8634;15</button><button data-n="R">&#8635;15</button><br><button id=ed_cp>copy</button> <button id=ed_ps>paste</button> ' + '<button id=ed_del>' + (e.added ? 'delete' : 'remove') + '</button>'
       + '<div class=h>hold G + move mouse to drag on the ground plane; Ctrl+C / Ctrl+V copy and paste at the cursor</div>'
-      + (e.params.length ? '<details' + (regOpen || linkPick ? ' open' : '') + '><summary>registers</summary>' + regHtml + '<div class=h>Pointer-backed strings, dialogue/audio tables, sound links with play/pause previews, and music-bank resources are shown as linked data. Float, fixed-point angle, boolean, music-cue, mission-type, belt-lock, and RanxBlocker belt registers use typed controls; other numeric registers remain raw values with script-use hints where available. Linked object registers have a link... button: press it, then click the object to link to (same level; Esc cancels).</div></details>' : '');
+      + (e.params.length ? '<details' + (regOpen || linkPick ? ' open' : '') + '><summary>registers</summary>' + regHtml + '<div class=h>Pointer-backed strings, dialogue/audio tables, sound links with play/pause previews, and music-bank resources are shown as linked data. Float, fixed-point angle, boolean, music-cue, mission-type, belt-lock, and RanxBlocker belt registers use typed controls; other numeric registers remain raw values with script-use hints where available. Linked object registers have a link... button: press it, then click the object to link to (same level; Esc cancels).</div></details>' : '')
+      + scriptParameterRows(R, SI);
 
     triggerEditor.render(S, Viewer.sel, R);
     pathEditor.render(S, Viewer.sel, R);
@@ -752,6 +950,32 @@ export function installEntityEditor({
     S.querySelectorAll('input[data-float-k]').forEach(i => i.onchange = () => setReg(R, +i.dataset.floatK, floatToBits(+i.value)));
     S.querySelectorAll('input[data-angle-k]').forEach(i => i.onchange = () => setReg(R, +i.dataset.angleK, angleToBits(i.value)));
     S.querySelectorAll('input[data-bool-k]').forEach(i => i.onchange = () => setReg(R, +i.dataset.boolK, i.checked ? 1 : 0));
+    S.querySelectorAll('[data-script-param]').forEach(i => i.onchange = () => {
+      const [callOff, argIndex] = String(i.dataset.scriptParam || '').split(':').map(Number);
+      const call = SI && SI.c && (SI.c.parameters || []).find(x => x.call === callOff), arg = call && call.args.find(x => x.index === argIndex);
+      if (!arg) return;
+      const uiKind = i.dataset.scriptParamKind || 'int', kind = uiKind === 'sound' ? 'pointer' : uiKind;
+      const value = uiKind === 'bool' ? !!i.checked : Number(i.value);
+      try {
+        const message = applyScriptParameterEdits(R, SI, [{ source: arg.source, type: arg.type, kind, value, call, argIndex }]);
+        if (uiKind === 'sound') {
+          const option = Array.from(i.options || []).find(o => String(o.value) === String(i.value));
+          const button = i.parentNode && i.parentNode.querySelector ? i.parentNode.querySelector('button[data-script-sound-preview]') : null;
+          if (button) { button.dataset.soundBankOff = option && option.dataset.bankOff || ''; button.disabled = !button.dataset.soundBankOff; setPreviewButton(button, 'stopped'); }
+        }
+        update(); if (Viewer.$('ed_sum')) Viewer.$('ed_sum').textContent = message + '. Save the project to keep it; Build patched .vol to apply it.';
+      } catch (error) { if (Viewer.$('ed_sum')) Viewer.$('ed_sum').textContent = 'script parameter edit failed: ' + (error && error.message || error); }
+    });
+    S.querySelectorAll('input[data-script-rgb]').forEach(i => i.onchange = () => {
+      const callOff = Number(i.dataset.scriptRgb), call = SI && SI.c && (SI.c.parameters || []).find(x => x.call === callOff);
+      if (!call || !/^#[0-9a-f]{6}$/i.test(i.value)) return;
+      const rgb = [1, 3, 5].map(n => parseInt(i.value.slice(n, n + 2), 16));
+      try {
+        const requested = rgb.map((value, argIndex) => ({ source: call.args[argIndex].source, type: call.args[argIndex].type, kind: 'rgb', value, call, argIndex }));
+        const message = applyScriptParameterEdits(R, SI, requested);
+        update(); if (Viewer.$('ed_sum')) Viewer.$('ed_sum').textContent = message + '. Save the project to keep it; Build patched .vol to apply it.';
+      } catch (error) { if (Viewer.$('ed_sum')) Viewer.$('ed_sum').textContent = 'RGB edit failed: ' + (error && error.message || error); }
+    });
     S.querySelectorAll('select[data-music-k]').forEach(i => i.onchange = () => setReg(R, +i.dataset.musicK, +i.value));
     S.querySelectorAll('select[data-mission-type-k]').forEach(i => i.onchange = () => setReg(R, +i.dataset.missionTypeK, +i.value));
     S.querySelectorAll('select[data-belt-lock-k]').forEach(i => i.onchange = () => setReg(R, +i.dataset.beltLockK, +i.value));
@@ -773,6 +997,13 @@ export function installEntityEditor({
       else setSound(R, +i.dataset.soundOwner, +i.dataset.soundSlot, +i.value, i.dataset.soundOwnerKind || 'data');
     });
     S.querySelectorAll('button[data-sound-preview]').forEach(b => b.onclick = () => togglePreview(b));
+    // Script-parameter previews are nested inside expandable native-call rows.
+    // Give them an explicit handler so the click never bubbles into row/summary
+    // handlers and the browser gesture is passed directly to AudioContext.
+    S.querySelectorAll('button[data-script-sound-preview]').forEach(b => b.onclick = event => {
+      if (event) { event.preventDefault && event.preventDefault(); event.stopPropagation && event.stopPropagation(); }
+      return togglePreview(b);
+    });
     S.querySelectorAll('button[data-sound-import]').forEach(b => b.onclick = () => {
       const input = b.parentNode && b.parentNode.querySelector ? b.parentNode.querySelector('input[data-sound-import-file]') : null;
       if (input) input.click();
