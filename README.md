@@ -8,7 +8,7 @@ Features
 
 Level, collision, trigger, model, script and texture viewing. Either separate or all together in the full viewer, displayed as in game.
 
-Strat script editing through the bytecode.
+Strat script editing through the bytecode or through exposed parameters/values in the sidebar
 
 Transplanting objects and their required dependencies between levels/.vol's/.avl's.
 
@@ -18,11 +18,15 @@ Trigger box editing/type conversion.
 
 Texture replacement.
 
+Model swapping (global per-script/per-level.)
+
 Saveable list of prefabs to copy across levels.
 
-Custom levels
+Custom levels.
 
-Custom models
+Custom models.
+
+Custom player model (either swapping existing models or custom model from blender).
 
 
 Wip
@@ -34,4 +38,3 @@ Transparency display is dodgy on a few textures.
 Proper model display defaults so it looks "better" or more accurate in the editor.
 
 Probably more stuff idk.
-
