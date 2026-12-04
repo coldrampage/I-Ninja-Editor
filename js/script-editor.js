@@ -55,9 +55,9 @@ document.addEventListener('click',e=>{const t=e.target.closest('[data-a],[data-a
 const oofA=Viewer.openFiles;Viewer.openFiles=async fs=>{for(const k in ASMC)delete ASMC[k];for(const k in ASMBUF)delete ASMBUF[k];asmW='';return oofA(fs)};
 const osdet=Viewer.scrDetail;Viewer.scrDetail=function(){osdet();try{asmBox()}catch(e){console.error(e)}};
 // project file: code edits travel with the project (text only, no game data) and are fingerprinted like the other edits
-function scriptWadsFp(){const out={};for(const w in(getProject().scripts||{})){const s=getProject().scripts[w];if(!s.blocks||!Object.keys(s.blocks).length)continue;const g=getWad(w);
-  if(g){const fp={A:EC.fnv(g.A),B:EC.fnv(g.B)};if(s.fp&&(s.fp.A!==fp.A||s.fp.B!==fp.B))throw w+' does not match the base these code edits were made for';s.fp=fp;s.vol=volOf(w)||getVolName()}
-  out[w]={vol:volOf(w)||s.vol,fp:s.fp,blocks:s.blocks}}return out}
+function scriptWadsFp(){const out={};for(const w in(getProject().scripts||{})){const s=getProject().scripts[w],hasBlocks=!!(s.blocks&&Object.keys(s.blocks).length),hasSounds=!!(s.sounds&&Object.keys(s.sounds).length);if(!hasBlocks&&!hasSounds)continue;const g=getWad(w);
+  if(g){const fp={A:EC.fnv(g.A),B:EC.fnv(g.B)};if(s.fp&&(s.fp.A!==fp.A||s.fp.B!==fp.B))throw w+' does not match the base these script/audio edits were made for';s.fp=fp;s.vol=volOf(w)||getVolName()}
+  out[w]={vol:volOf(w)||s.vol,fp:s.fp,blocks:s.blocks||{},sounds:s.sounds||{}}}return out}
 
 
   return { scriptWadsFp };

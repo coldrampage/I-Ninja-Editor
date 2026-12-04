@@ -47,9 +47,11 @@ function patchLcs0(A0,B0,ops,wadName,srcWad,env){
  const gshim={get A(){return A},rel,alloc,addRel,W:(o,v)=>W(o,v),U,newSpec:[],addRelTo:(arr,o)=>{if(!rel.has(o)){rel.add(o);arr.push(o)}},addSpec:(k,loc,rels)=>gshim.newSpec.push({kind:(0x80000000|k)>>>0,loc,rels})},gctx={};
  const gcopy=(sw,wn,v)=>{let g=gctx[wn];if(!g){const S=SrcCtx(sw.A,sw.B),T=SrcCtx(A0,B0);S.wadName=wn;g=gctx[wn]={S,res:resResolver(S,T).hook,memo:new Map()}}
   return copyGraph(g.S,gshim,[v],{res:g.res,cls:n=>{const o=clsByName(n);return o<0?null:o},snd:env&&env.snd},{addRes:true,memo:g.memo}).get(v)};
- const writeTextSlot=(slot,value)=>{
-  if(!rel.has(slot)||slot<0||slot+4>A.length)throw'text link at @'+slot.toString(16)+' is not a relocated pointer';
-  const old=U(slot);if(old<1||old>=A.length)throw'text pointer at @'+slot.toString(16)+' has an invalid target';let end=old;while(end<A.length&&end-old<=4096&&A[end]!==0)end++;if(end>=A.length||end-old>4096)throw'text pointer at @'+slot.toString(16)+' does not target a bounded string';
+ const writeTextSlot=(slot,value,allowEmptyPointer=false)=>{
+  if(slot<0||slot+4>A.length)throw'text link at @'+slot.toString(16)+' is outside the data block';
+  const linked=rel.has(slot),old=U(slot);
+  if(!linked){if(!allowEmptyPointer||old!==0)throw'text link at @'+slot.toString(16)+' is not a relocated pointer or an explicitly supported empty string slot';}
+  else{if(old<1||old>=A.length)throw'text pointer at @'+slot.toString(16)+' has an invalid target';let end=old;while(end<A.length&&end-old<=4096&&A[end]!==0)end++;if(end>=A.length||end-old>4096)throw'text pointer at @'+slot.toString(16)+' does not target a bounded string';}
   const text=String(value);if(text.includes('\0'))throw'text cannot contain a NUL character';
   const bytes=new TextEncoder().encode(text);if(bytes.length>4096)throw'text is too long ('+bytes.length+' UTF-8 bytes)';
   const p=alloc(bytes.length+2,4);A[p]=0;A.set(bytes,p+1);A[p+1+bytes.length]=0;W(slot,p+1);addRel(slot);
@@ -63,42 +65,58 @@ function patchLcs0(A0,B0,ops,wadName,srcWad,env){
   if(oldInfo&&oldInfo.kind!==info.kind)throw'sound format mismatch: '+oldInfo.kind+' cannot be replaced with '+info.kind;
   W(slot,off);addRel(slot);
  };
- const customSoundHandles=new Map();
- const writeCustomSoundSlot=(slot,id)=>{
+ const customSoundHandles=new Map(),scriptSoundHandles={};
+ const customSoundHandle=id=>{
+  id=String(id);
+  if(customSoundHandles.has(id))return customSoundHandles.get(id);
   if(!env||!env.snd||typeof env.snd.addCustom!=='function')throw"custom sound import needs the target volume's paired .avl loaded";
   const asset=env.audioAssets&&env.audioAssets[id];if(!asset)throw'custom sound asset '+id+' is missing from the project; re-import it';
-  if(customSoundHandles.has(id)){writeSoundSlot(slot,customSoundHandles.get(id));return}
   const place=env.snd.addCustom(asset);
   const bankBytes=makeCustomSoundBank(asset,place.off,place.len);
   const bankOff=alloc(bankBytes.length,16);A.set(bankBytes,bankOff);
   gshim.addSpec(0x113,bankOff,[]);
   const handleOff=alloc(4,4);W(handleOff,bankOff);rel.add(handleOff);gshim.addSpec(0x115,handleOff,[handleOff]);
   customSoundHandles.set(id,handleOff);
-  writeSoundSlot(slot,handleOff);
+  return handleOff;
  };
- const writeCustomMusicBank=(bankOff,id)=>{
-  if(!env||!env.snd||typeof env.snd.addCustom!=='function')throw"music replacement needs the matching volume's paired .avl loaded";
-  const asset=env.audioAssets&&env.audioAssets[id];if(!asset)throw'custom music asset '+id+' is missing from the project; re-import it';
-  if(!(imp[0x80000113]||[]).includes(bankOff))throw'music bank @'+bankOff.toString(16)+' is not a registered level resource';
+ const writeCustomSoundSlot=(slot,id)=>writeSoundSlot(slot,customSoundHandle(id));
+ // Script Sound_Play-family parameters point directly at a registered 0x115
+ // sound handle rather than a data-table slot. Allocate those resources in the
+ // same pass as register-backed sound replacements so the returned handle can
+ // be linked into the bytecode after this LCS resource table has been rebuilt.
+ for(const edit of ops.scriptSounds||[]){
+  const id=String(edit&&typeof edit==='object'?edit.customId:edit||'');
+  if(!id)throw'script sound import is missing its custom audio ID';
+  const asset=env&&env.audioAssets&&env.audioAssets[id];
+  if(!asset)throw'script sound asset '+id+' is missing from the project; re-import it';
+  if(edit&&typeof edit==='object'&&edit.kind&&asset.kind!==edit.kind)throw'script sound '+id+' storage type changed; reselect or reimport the sound';
+  scriptSoundHandles[id]=customSoundHandle(id);
+ }
+ const writeCustomAudioBank=(bankOff,id,label='audio')=>{
+  if(!env||!env.snd||typeof env.snd.addCustom!=='function')throw label+' replacement needs the matching volume\'s paired .avl loaded';
+  const asset=env.audioAssets&&env.audioAssets[id];if(!asset)throw'custom '+label+' asset '+id+' is missing from the project; re-import it';
+  if(!(imp[0x80000113]||[]).includes(bankOff))throw label+' bank @'+bankOff.toString(16)+' is not a registered level resource';
   const info=bankInfo(A,bankOff),riff=riffChunks(A,bankOff);
-  if(!info||!riff||!['WAVE','WAVS'].includes(info.kind))throw'music target @'+bankOff.toString(16)+' is not a supported WAVE/WAVS bank';
-  if(asset.kind!==info.kind)throw'music format mismatch: '+info.kind+' cannot be replaced with '+asset.kind;
+  if(!info||!riff||!['WAVE','WAVS'].includes(info.kind))throw label+' target @'+bankOff.toString(16)+' is not a supported WAVE/WAVS bank';
+  if(asset.kind!==info.kind)throw label+' format mismatch: '+info.kind+' cannot be replaced with '+asset.kind;
+  // Retail wsmp chunks are deliberately retained verbatim. Across original levels their loop fields do not consistently match the standard sample-count interpretation or the ADPCM stream bounds, so rewriting them from the replacement duration would be speculative and can break game-specific looping.
   const fmt=riff.chunks['fmt ']&&riff.chunks['fmt '][0],fact=riff.chunks.fact&&riff.chunks.fact[0],strm=riff.chunks.strm&&riff.chunks.strm[0];
-  if(!fmt||fmt.n<20||!fact||fact.n<4||!strm||strm.n<8)throw'music bank @'+bankOff.toString(16)+' has an unsupported descriptor layout';
+  if(!fmt||fmt.n<20||!fact||fact.n<4||!strm||strm.n<8)throw label+' bank @'+bankOff.toString(16)+' has an unsupported descriptor layout';
   const channels=+asset.channels,rate=+asset.sampleRate,samples=+asset.samples,blockAlign=36*channels;
-  if((channels!==1&&channels!==2)||!Number.isInteger(rate)||rate<8000||rate>48000||!Number.isInteger(samples)||samples<1)throw'custom music metadata is invalid';
-  const place=env.snd.addCustom(asset);if(place.kind!==info.kind)throw'music storage type changed unexpectedly';
+  if((channels!==1&&channels!==2)||!Number.isInteger(rate)||rate<8000||rate>48000||!Number.isInteger(samples)||samples<1)throw'custom '+label+' metadata is invalid';
+  const place=env.snd.addCustom(asset);if(place.kind!==info.kind)throw label+' storage type changed unexpectedly';
   const fd=new DataView(A.buffer,A.byteOffset,A.byteLength);
   fd.setUint16(fmt.at,0x0069,true);fd.setUint16(fmt.at+2,channels,true);fd.setUint32(fmt.at+4,rate,true);
   fd.setUint32(fmt.at+8,Math.round(rate*blockAlign/64),true);fd.setUint16(fmt.at+12,blockAlign,true);fd.setUint16(fmt.at+14,4,true);fd.setUint16(fmt.at+16,2,true);fd.setUint16(fmt.at+18,64,true);
   fd.setUint32(fact.at,samples,true);fd.setUint32(strm.at,place.off,true);fd.setUint32(strm.at+4,place.len,true);
  };
- for(const [bankKey,assetId] of Object.entries(env&&env.musicAssets||{}))if(assetId)writeCustomMusicBank(+bankKey,String(assetId));
+ for(const [bankKey,assetId] of Object.entries(env&&env.musicAssets||{}))if(assetId)writeCustomAudioBank(+bankKey,String(assetId),'music');
+ for(const [bankKey,assetId] of Object.entries(env&&env.soundAssets||{}))if(assetId)writeCustomAudioBank(+bankKey,String(assetId),'sound');
  const editValue=(x,key)=>x&&typeof x==='object'?x[key]:x;
  const applyAddedDataEdits=(a,sw,same,sourceInit,targetInit)=>{
   const g=gctx[a.from.w];
   const targetSlot=edit=>{const owner=+edit.owner,sourceSlot=+edit.slot;if(edit.ownerKind==='init')return targetInit+(sourceSlot-sourceInit);const destOwner=g&&g.memo.has(owner)?g.memo.get(owner):(same?owner:null);if(destOwner===undefined||destOwner===null)throw'linked data block @'+owner.toString(16)+' was not copied with '+a.from.w+'; its text/audio link cannot be edited safely';return destOwner+(sourceSlot-owner)};
-  for(const[slot,edit]of Object.entries(a.texts||{})){const rec=edit&&typeof edit==='object'?{...edit,slot:+slot}:{owner:+slot,slot:+slot,value:edit};writeTextSlot(targetSlot(rec),rec.value);}
+  for(const[slot,edit]of Object.entries(a.texts||{})){const rec=edit&&typeof edit==='object'?{...edit,slot:+slot}:{owner:+slot,slot:+slot,value:edit};writeTextSlot(targetSlot(rec),rec.value,!!rec.allowEmptyPointer);}
   for(const[slot,edit]of Object.entries(a.sounds||{})){const rec=edit&&typeof edit==='object'?{...edit,slot:+slot}:{owner:+slot,slot:+slot,off:edit};const dst=targetSlot(rec);if(rec.customId)writeCustomSoundSlot(dst,rec.customId);else{const sourceOff=+rec.off;const targetOff=gcopy(sw,a.from.w,sourceOff);writeSoundSlot(dst,targetOff)}}
  };
  const moveShape=(sp,dd,seen)=>{if(!sp||seen.has(sp))return;seen.add(sp);const ty=U(sp)&0xffff,cnt=U(sp)>>>16,pp=U(sp+4);
@@ -175,6 +193,7 @@ function patchLcs0(A0,B0,ops,wadName,srcWad,env){
  // ---- 1) in-place edits of existing instances
  const doneNodes=new Set(),doneShapes=new Set();
  for(const[k,m]of Object.entries(ops.mods||{})){const i=+k;if(!(i<nin))throw'instance '+i+' out of range in '+wadName;if(del.has(i))continue;const o=ins+i*INS,dd=m.d||[0,0,0];
+  if(m.classAlias){const alias=clsByName(String(m.classAlias));if(alias<0)throw'class alias '+m.classAlias+' does not exist in '+wadName;W(o+0x28,alias);addRel(o+0x28)}
   if(dd.some(x=>x)){for(let a=0;a<3;a++)WF(o+0x10+4*a,F(o+0x10+4*a)+dd[a]);if(!m.trigger)moveShape(U(o+0x34),dd,doneShapes);
    const pn=U(o+0x30);if(pn&&!m.path)for(const n of pathNodes(d,U,pn))if(!doneNodes.has(n)){doneNodes.add(n);for(let a=0;a<3;a++)WF(n+8+4*a,F(n+8+4*a)+dd[a])}}
   if(m.path){const pos=[F(o+0x10),F(o+0x14),F(o+0x18)];writePathOverride(o,m.path.map(n=>n.map((v,k)=>v+pos[k])),m.pathMap,true)}
@@ -184,9 +203,9 @@ function patchLcs0(A0,B0,ops,wadName,srcWad,env){
   if(rg.length||initTextEntries.length){const cp=U(o+0x28),ni=d.getUint16(cp+0x18,true),old=U(o+0x2c),np=alloc(4*Math.max(ni,1));
    for(let r=0;r<ni;r++){W(np+4*r,U(old+4*r));if(rel.has(old+4*r))addRel(np+4*r)}W(o+0x2c,np);addRel(o+0x2c);
    for(const[r,v]of rg){if(!(+r<ni))throw'register '+r+' out of range';rel.delete(np+4*r);W(np+4*r,v)}
-   for(const[slot,edit]of initTextEntries){const rec=edit&&typeof edit==='object'?edit:{owner:old,slot:+slot,value:edit};const dst=np+(+slot-(+rec.owner));writeTextSlot(dst,rec.value)}
+   for(const[slot,edit]of initTextEntries){const rec=edit&&typeof edit==='object'?edit:{owner:old,slot:+slot,value:edit};const dst=np+(+slot-(+rec.owner));writeTextSlot(dst,rec.value,!!rec.allowEmptyPointer)}
   }
-  for(const[slot,edit]of textEntries)if(!(edit&&typeof edit==='object'&&edit.ownerKind==='init'))writeTextSlot(+slot,editValue(edit,'value'));
+  for(const[slot,edit]of textEntries)if(!(edit&&typeof edit==='object'&&edit.ownerKind==='init'))writeTextSlot(+slot,editValue(edit,'value'),!!(edit&&typeof edit==='object'&&edit.allowEmptyPointer));
   for(const[slot,edit]of Object.entries(m.sounds||{})){const rec=edit&&typeof edit==='object'?edit:{off:edit};if(rec.customId)writeCustomSoundSlot(+slot,rec.customId);else writeSoundSlot(+slot,+editValue(edit,'off'))}
  }
  // ---- 2) new instances: move the instance table (and link table) to the end of the block and append
@@ -270,7 +289,7 @@ function patchLcs0(A0,B0,ops,wadName,srcWad,env){
   lk.sort((a,b)=>a[0]-b[0]||a[1]-b[1]);
   W(h+0x28,T);d.setUint16(h+0x30,nn,true);
   if(lk.length!==nlk||(lkChanged&&lk.length)){const L=alloc(4*lk.length,4);lk.forEach(([ow,rg],i)=>{d.setUint16(L+4*i,ow,true);d.setUint16(L+4*i+2,rg,true)});W(h+0x2c,L);d.setUint16(h+0x32,lk.length,true)}}
- return{A:A.slice(0,len),B:mergeB(B0,newRel,gshim.newSpec)}}
+ return{A:A.slice(0,len),B:mergeB(B0,newRel,gshim.newSpec),scriptSoundHandles}}
 // ---- rebuild a whole volume: replaced = {fileName: Uint8Array}; all other files are copied byte for byte. Returns Blob parts.
 function rebuildVol(ab,replaced){const files=parseVol(ab),d=new DataView(ab),u8=new Uint8Array(ab),base=16+12*d.getUint32(d.byteOffset+8,true);
  const dir=u8.slice(0,files[0].off),dd=new DataView(dir.buffer),n=files.length,parts=[dir];let pos=files[0].off;
@@ -334,6 +353,11 @@ function referrers(A,B,idx){const imp=fixups(B),h=(imp[0x8000010e]||[])[0];if(h=
 // under private aliases so importing one level's class cannot silently bind to a different
 // implementation/resource set already present in the destination.
 function patchLcs(A0,B0,ops,wadName,srcWad,env){
+ const classCloneMaps={},baseToCurrentBlocks=new Map();
+ // Keep a stable map from the code-block offsets in the loaded source LCS to
+ // their current addresses as earlier class transplants re-emit the code area.
+ // Duplicate-class parameter overrides are keyed by those original offsets.
+ for(const [p] of SrcCtx(A0,B0).w.blocks)baseToCurrentBlocks.set(p,p);
  for(const k of ops.classes||[]){const sw=k.from.w===wadName?{A:A0,B:B0}:srcWad(k.from.w);if(!sw)throw'class source '+k.from.w+' not found';const S=SrcCtx(sw.A,sw.B);S.wadName=k.from.w;
   const tc=new Map(siWad(A0,B0).classes.map(c=>[c.name,c.off])),variants=k.variants||[],aliases=Object.fromEntries(variants.map(v=>[v.name,v.alias]));
   const names=[];if(!tc.has(k.from.name))names.push(k.from.name);
@@ -341,8 +365,29 @@ function patchLcs(A0,B0,ops,wadName,srcWad,env){
   if(!names.length)continue;   // root and all recorded source variants are already present
   const T=SrcCtx(A0,B0),cls=n=>(aliases[n]&&tc.has(aliases[n])?tc.get(aliases[n]):tc.get(n));
   const preserveExternalEvents=k.preserveExternalEvents==null?k.from.w.toLowerCase()===wadName.toLowerCase():!!k.preserveExternalEvents;
-  const r=transplantClasses(A0,B0,S,names,{res:resResolver(S,T).hook,cls,addRes:true,snd:env&&env.snd},{allowDup:variants.length>0,aliases,preserveExternalEvents});A0=r.A;B0=r.B}
- return patchLcs0(A0,B0,ops,wadName,srcWad,env)}
+  const r=transplantClasses(A0,B0,S,names,{res:resResolver(S,T).hook,cls,addRes:true,snd:env&&env.snd},{allowDup:variants.length>0,aliases,preserveExternalEvents});
+  // r.codeBlockMap uses the code-block addresses that existed immediately
+  // before this transplant. Resolve those addresses back to the original LCS
+  // offsets BEFORE applying this transplant's code-region relocation delta.
+  // Existing clone destinations, by contrast, move with the earlier code
+  // region and therefore must be shifted after the new stable map is made.
+  let stableMap=null;
+  if(k.cloneId){
+   const currentToBase=new Map([...baseToCurrentBlocks].map(([base,current])=>[current,base])),currentMap=r.codeBlockMap||{};
+   stableMap={};
+   for(const [current,destination] of Object.entries(currentMap)){const base=currentToBase.get(Number(current));if(base!==undefined)stableMap[String(base)]=destination}
+   if(!Object.keys(stableMap).length)throw'could not resolve copied code blocks for unique class '+k.cloneId;
+  }
+  const delta=Number(r.codeRegionDelta)||0;
+  if(delta){
+   for(const [base,current] of baseToCurrentBlocks)baseToCurrentBlocks.set(base,current+delta);
+   for(const map of Object.values(classCloneMaps))for(const key of Object.keys(map))map[key]+=delta;
+  }
+  if(k.cloneId)classCloneMaps[String(k.cloneId)]=stableMap;
+  A0=r.A;B0=r.B}
+ const result=patchLcs0(A0,B0,ops,wadName,srcWad,env);
+ if(Object.keys(classCloneMaps).length)result.classCloneMaps=classCloneMaps;
+ return result}
 
 // Stage 1 native custom-model writer. It imports only the embedded 32-bit TGA
 // resources from project assets. No mesh, render part, model descriptor, STRAT
@@ -1472,7 +1517,15 @@ function ResIndex(S){const A=S.A,U=S.U,memo=new Map(),SOUND=[0x113,0x115];let no
  return{key,map,describe}}
 const EC_KN={1:'texture',4:'level data',6:'material',7:'material',8:'skeleton/animation',0x20:'draw part',0x21:'mesh part',0x22:'mesh part',0x23:'vertex buffer',0x24:'mesh',0x113:'sound bank',0x115:'sound'};
 // hook for transplantClasses/copyData: resources are looked up in the target by name/content
-function resResolver(S,T){const si=ResIndex(S),ti=ResIndex(T);return{hook:(type,off)=>{const to=ti.map.get(si.key(off));if(to==null)throw'it needs '+si.describe(off)+', which this level does not have';if((type===0x113||type===0x115)&&T.res.get(to)!==type)throw'internal: the sound equivalent found for '+si.describe(off)+' has a different resource type';return to},si,ti}}
+function resResolver(S,T){const si=ResIndex(S),ti=ResIndex(T);return{hook:(type,off)=>{
+ // A same-LCS clone must retain the exact resource identity, not merely a
+ // structurally similar mesh/part. Different breakable fragments often share
+ // geometry and transforms, but their owning model descriptors are distinct.
+ // ResIndex intentionally coalesces such matches for cross-level imports;
+ // doing so within the same LCS can replace a debris model with its intact
+ // counterpart (or vice versa).
+ if(S.A===T.A&&S.B===T.B&&T.res.get(off)===type)return off;
+ const to=ti.map.get(si.key(off));if(to==null)throw'it needs '+si.describe(off)+', which this level does not have';if((type===0x113||type===0x115)&&T.res.get(to)!==type)throw'internal: the sound equivalent found for '+si.describe(off)+' has a different resource type';return to},si,ti}}
 // ---- class transplant: copy whole code blocks (with every class that lives in them), their class records and event segments into another wad
 // Layout facts verified on all level wads: a class's code lies entirely inside the block its record names (+0x0c); classes are stored in ascending code order;
 // event ranges can overlap as inherited suffixes, while per-class lists (+0x1c) are flat-table segments. Same-LCS clones retain each class's exact event range.
@@ -1565,7 +1618,7 @@ function transplantOnce(A0,B0,S,names,hooks,opt){opt=opt||{};const bld=Builder(A
  for(let i=0;i<ncl;i++){const o=clsNew+i*0x2c;if(tcls[i].bind>=ins)W(o+0x1c,bindNew+bindOldBytes);if(tcls[i].ev0>=cl0)W(o+0x24,evStart);if(tcls[i].st0===cl0)W(o+0x28,evStart)}   // ranges that ended at the class table now end where the old events end (the new classes' events must not become theirs)   // empty segments at the old end now start where the new ones begin
  // header
  W(h+0x10,codeNew);W(h+0x1c,ncode+newWords);W(h+0x14,clsNew);W(h+0x20,ncl+grp.length);W(h+0x28,insNew);W(h+0x2c,lnkNew);
- const r=bld.finish();r.classes=grp.map(c=>(opt.aliases&&opt.aliases[c.name])||c.name);r.sourceClasses=grp.map(c=>c.name);return r}
+ const r=bld.finish();r.classes=grp.map(c=>(opt.aliases&&opt.aliases[c.name])||c.name);r.sourceClasses=grp.map(c=>c.name);r.codeBlockMap=Object.fromEntries(bmap);r.codeRegionDelta=codeNew-code;return r}
 // ---- per-level resource directory. The game does not find textures/meshes through the parts that use them: every level has a directory
 // {ntex @p-4, *texTable @p, nmesh @p+4, *meshTable @p+8} and creates the D3D textures / vertex+index buffers only for what these tables list
 // (all kind-1 textures; all kind-0x24 meshes plus the kind-0x23 vertex-buffer object). Verified equal to the real counts in every untouched level.
@@ -2264,7 +2317,7 @@ function parseModels(A,B){const imp=fixups(B),meshes=imp[0x80000024]||[],vertexB
   const isTable=a=>a>0&&a%4===0&&a+4<=A.length&&imp.rel.has(a)&&(()=>{const dd=rd(a);return dd%16===0&&readModelName(dd)&&((imp.rel.has(dd)&&pset.has(rd(dd)))||(imp.rel.has(dd+4)&&pset.has(rd(dd+4))))})();
   const seen=new Map();for(const [pc,i] of ins){if(i.mn!=='mov'||i.form!=='ri32')continue;const imm=i.ext[0];if(!isTable(imm))continue;const r=rng.find(x=>x[0]<=pc&&pc<x[1]);if(!r)continue;if(!seen.has(imm))seen.set(imm,new Set());seen.get(imm).add(r[2])}
   const direct=new Set(modelRefs.map(x=>x.cls+'|'+x.table));let added=0;
-  for(const [tb,cl] of seen){if(cl.size>3)continue;for(const c of cl){if(direct.has(c+'|'+tb))continue;modelRefs.push({cls:c,native:'ClassTableRef',table:tb,call:0,arg:0});added++}}
+  for(const [tb,cl] of seen){if(cl.size>3)continue;for(const c of cl){if(direct.has(c+'|'+tb))continue;const ref={cls:c,native:'ClassTableRef',table:tb,call:0,arg:0,scope:'entry'};modelRefs.push(ref);resolvedModelRefs.push(ref);added++}}
   modelRefs.indirectAdded=added}}catch(e){console.warn('class table-ref scan failed',e)}
  const scriptDescriptorRoles=new Set();
  const addCls=(g,ref)=>{if(ref.native==='ClassTableRef'){(g._prob=g._prob||new Set()).add(ref.cls);if(ref.cls&&Number.isInteger(ref.table))g.classTableRefs.push({cls:ref.cls,table:ref.table})}else{g._classes.add(ref.cls);if(ref.scope==='entry'){g._entryClasses.add(ref.cls);g.entryRefs.push({cls:ref.cls,native:ref.native,call:ref.call,arg:ref.arg,table:ref.table,register:ref.register,conditions:ref.conditions||[]})}else if(ref.scope==='handler')g._handlerClasses.add(ref.cls)}};

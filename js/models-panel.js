@@ -1,9 +1,9 @@
 // Models panel: browsing parsed meshes, previewing and assigning 3D overlays.
 import { siWad, SiAn, alphaProps, parseTga, parseMaterialResources, instances as parseLcsInstances } from './vol-core.js?v=step216-bundle-textures-1024';
 import { parseIninjaModelBundle, bytesToBase64, base64ToBytes, editorPreviewUvs } from './custom-models.js?v=step216-bundle-textures-1024';
-import { setEntityOverlayRefresh, setEntityOverlayUpdater, setExtraEntityProvider } from './viewer.js?v=step216-bundle-textures-1024';
-import { resolveEntryModelSelection } from './entry-models.js?v=step216-bundle-textures-1024';
-import { resolveModelMaterialPasses, modelMaterialPassIsDynamic, modelMaterialPassState } from './model-material-preview.js?v=step216-bundle-textures-1024';
+import { setEntityOverlayRefresh, setEntityOverlayUpdater, setExtraEntityProvider } from './viewer.js?v=step242-standalone-project-editability';
+import { resolveEntryModelSelection, cloneAwareEntryModelQuery, isNonRenderingMapClass } from './entry-models.js?v=step238-nonvisual-appearance-policy';
+import { resolveModelMaterialPasses, modelMaterialPassIsDynamic, modelMaterialPassState } from './model-material-preview.js?v=step233-uv-rotation-direction';
 
 export function installModelEditor({Viewer, THREE, EC, getProject, getWad, wadOf, summary}) {
 // ---- models: browse the object meshes of any strat wad, assign one to an entity (or a class) so it is drawn in the 3D view; assignments are saved in the project
@@ -220,9 +220,10 @@ function collisionDetail(c){
 // the default appearance. Per-instance init values resolve simple entry branches.
 const AUTOC={};
 function autoModel(q,w){const g=getWad(w);if(!g)return null;const AL=modelsOf(w);if(!AL.modelGroups||!AL.entryModelRefs)return null;
+ const modelQ=cloneAwareEntryModelQuery(q,getProject(),w),sourceClass=modelQ.sourceClass||'';
  const params=(q.params||[]).map(x=>x&&Number.isFinite(Number(x.v))?Number(x.v):null).join(',');
- const key=w+'|'+q.n+'|'+q.i+'|'+params;if(Object.prototype.hasOwnProperty.call(AUTOC,key))return AUTOC[key];
- return AUTOC[key]=resolveEntryModelSelection(AL,q,g.A,{wadName:String(w)})||null}
+ const key=w+'|'+q.n+'|'+q.i+'|'+sourceClass+'|'+params;if(Object.prototype.hasOwnProperty.call(AUTOC,key))return AUTOC[key];
+ return AUTOC[key]=resolveEntryModelSelection(AL,modelQ,g.A,{wadName:String(w)})||null}
 function autoAssignment(w,selection){const root=selection?.group;if(!root)return null;const models=selection.spawnedModels|| (selection.spawnedGroups||[]).map(group=>({group,offset:[0,0,0]}));return{w,groupId:root.id,groupOffset:selection.groupOffset||[0,0,0],groupRotation:selection.groupRotation||[0,0,0],auto:true,autoReason:selection.reason,autoCertainty:selection.certainty,randomPreview:!!selection.randomPreview,more:models.map(x=>({parts:x.group?.parts||[],groupId:x.group?.id,modelName:x.group?.displayName||x.group?.name,offset:x.offset||[0,0,0],rotation:x.rotation||[0,0,0],spawned:true,spawnClass:x.cls||null}))}}
 
 // ground snap: only for classes whose spawn-time script (entry + called subroutines) calls Strat_ProbeGround and then copies GroundHeight (prop 71) into PosY (prop 10)
@@ -413,7 +414,7 @@ function drawCustomModels(){
 }
 
 function drawModels(){if(!mgrp)mgrp=new THREE.Group();if(mgrp.parent!==Viewer.root)Viewer.root.add(mgrp);modelOverlayDynamicMaterials.clear();for(const c of[...mgrp.children]){mgrp.remove(c);if(c.material){for(const mt of[].concat(c.material)){if(mt?.userData?.modelDynamicClone){mt.dispose()}else if(c.userData&&c.userData.tintSrc)mt.dispose()}}}mgrp.scale.z=1;/* root already mirrors Z (root.scale.z=mz); mirroring mgrp again put overlays at +z */const sh=Viewer.$('md_show'),showModels=!sh||sh.checked,collMode=Viewer.$('md_coll_view')?.value||'off',showKd=!!Viewer.$('md_coll_kd')?.checked,showLeafRegions=!!Viewer.$('md_coll_leaf_regions')?.checked;mgrp.visible=true;
- const MS=getProject().models||{},au=Viewer.$('md_auto'),useAuto=!au||au.checked,sn=Viewer.$('md_snap'),useSnap=!sn||sn.checked;let csn=null;for(const q of Viewer.all){const w0=wadOf(q.L),M=MS[w0]||{};
+ const projectState=getProject(),MS=projectState.models||{},au=Viewer.$('md_auto'),useAuto=!au||au.checked,sn=Viewer.$('md_snap'),useSnap=!sn||sn.checked;let csn=null;for(const q of Viewer.all){const w0=wadOf(q.L),M=MS[w0]||{};
   // an object added from another level still points into its SOURCE level's data (until the patched .vol is built), so its model is looked up there
   const ad=q.added&&w0&&((getProject().wads[w0]||{}).adds||[])[q.added-1],ws=ad&&ad.from.w,xl=!!ws&&ws!==w0,Ms=xl?(MS[ws]||{}):M;
   const instanceAssignment=M['i:'+q.i]||(ad&&Ms['i:'+ad.from.i]);
@@ -428,7 +429,8 @@ function drawModels(){if(!mgrp)mgrp=new THREE.Group();if(mgrp.parent!==Viewer.ro
   // DragonWolf overlays can retain its death/gib subtree. Keep deliberate
   // per-instance assignments, but let the entry-aware resolver own these
   // class-wide default appearances.
-  const ignoreClassOverlay=spawnedDoorVariant||q.n==='GrindRailHelper'||q.n==='DragonWolf';
+  const previewClass=cloneAwareEntryModelQuery(q,projectState,w0).sourceClass||q.n;
+  const ignoreClassOverlay=spawnedDoorVariant||q.n==='GrindRailHelper'||q.n==='DragonWolf'||isNonRenderingMapClass(previewClass);
   let a=spawnedDoorVariant?null:(instanceAssignment||(ignoreClassOverlay?null:classAssignment));
   if(!a&&useAuto&&w0){const aw=xl?ws:w0,ag=autoModel(q,aw);a=autoAssignment(aw,ag)}
   if(!a&&collMode!=='off'&&w0){const ag=autoModel(q,w0);a=autoAssignment(w0,ag);if(a)a.collisionOnly=true}if(!a)continue;

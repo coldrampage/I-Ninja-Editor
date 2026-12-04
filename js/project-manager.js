@@ -8,6 +8,7 @@ import {parseIninjaLevelBundle, base64ToBytes} from './custom-models.js?v=step21
 import {makeInilevelStratAsset} from './inilevel-strat-adapter.js?v=step216-bundle-textures-1024';
 import {appendInilevelRender, makeEmptyStandaloneLcm, inspectSpatialCellRoot, findLevelDrawQueues} from './native-level-writer.js?v=step216-bundle-textures-1024';
 import { preferredCleanDonorLcm } from './sky-environment-policy.js?v=step178-paired-sky-donor';
+import { createPatchPackage, readPatchPackage, validatePatchProjectArchiveCoverage, sha256Hex, PATCH_FILE_EXTENSION, MAX_PATCH_FILE_BYTES } from './patch-format.js?v=step240-distributable-patch-import';
 function inilevelBounds(data) {
   const bounds = [[Infinity, Infinity, Infinity], [-Infinity, -Infinity, -Infinity]];
   let count = 0;
@@ -41,6 +42,14 @@ function translateInilevel(data, delta) {
     collision: data.collision ? {...data.collision, positions: translate(data.collision.positions)} : data.collision
   };
 }
+function isStandaloneProjectLcsTarget(wadName, levelModels) {
+  const key = String(wadName || '').toLowerCase();
+  if (!key) return false;
+  return (Array.isArray(levelModels) ? levelModels : []).some(record => {
+    const id = String(record && record.standaloneId || '').trim();
+    return /^\d{2}-\d{2}$/.test(id) && (id + '.LCS').toLowerCase() === key;
+  });
+}
 function placementNearNinjaStart(data, lcsA, lcsB, wadName) {
   const start = parseLcsInstances(lcsA, lcsB).find(entity => entity.n === 'NinjaStartPoint');
   if (!start || !Array.isArray(start.p) || !start.p.every(Number.isFinite)) {
@@ -59,41 +68,396 @@ function placementNearNinjaStart(data, lcsA, lcsB, wadName) {
   return {data: translateInilevel(data, delta), start, bounds, originalCentre: centre, targetCentre: target, delta};
 }
 
+export const CURRENT_PROJECT_VERSION = 2;
+
+// Project JSON migrations are deliberately explicit and forward-only. Version 1
+// projects are still accepted; legacy source references gain dependency records
+// without fabricated fingerprints, so they remain loadable but are clearly
+// marked as unverifiable until the matching source archive is loaded and saved.
+export function migrateProjectData(input, playableCharacterProfiles = {}) {
+  if (!input || typeof input !== 'object' || Array.isArray(input) || input.app !== 'ininja-editor') {
+    throw new Error('not an I-Ninja Editor project');
+  }
+  const project = input;
+  let version = Number.isInteger(Number(project.v)) ? Number(project.v) : 1;
+  if (version < 1) version = 1;
+  if (version > CURRENT_PROJECT_VERSION) throw new Error('project version ' + version + ' is newer than this editor supports (maximum ' + CURRENT_PROJECT_VERSION + ')');
+  while (version < CURRENT_PROJECT_VERSION) {
+    if (version === 1) {
+      project.dependencies = project.dependencies && typeof project.dependencies === 'object' ? project.dependencies : {};
+      project.dependencies.sources = project.dependencies.sources && typeof project.dependencies.sources === 'object' ? project.dependencies.sources : {};
+      project.dependencies.targets = project.dependencies.targets && typeof project.dependencies.targets === 'object' ? project.dependencies.targets : {};
+      project.dependencies.volumes = project.dependencies.volumes && typeof project.dependencies.volumes === 'object' ? project.dependencies.volumes : {};
+      version = 2;
+      project.v = version;
+    } else {
+      throw new Error('no migration path exists from project version ' + version);
+    }
+  }
+
+  project.vols = project.vols && typeof project.vols === 'object' ? project.vols : {};
+  project.models = project.models && typeof project.models === 'object' ? project.models : {};
+  project.scripts = project.scripts && typeof project.scripts === 'object' ? project.scripts : {};
+  project.prefabs = Array.isArray(project.prefabs) ? project.prefabs : [];
+  project.levelModels = Array.isArray(project.levelModels) ? project.levelModels : [];
+  project.wads = project.wads && typeof project.wads === 'object' ? project.wads : {};
+  project.textures = project.textures && typeof project.textures === 'object' ? project.textures : {};
+  project.tints = project.tints && typeof project.tints === 'object' ? project.tints : {};
+  project.audioAssets = project.audioAssets && typeof project.audioAssets === 'object' ? project.audioAssets : {};
+  project.display = project.display && typeof project.display === 'object' ? project.display : {};
+  project.customModels = project.customModels && typeof project.customModels === 'object' ? project.customModels : {};
+  project.dependencies = project.dependencies && typeof project.dependencies === 'object' ? project.dependencies : {};
+  project.dependencies.sources = project.dependencies.sources && typeof project.dependencies.sources === 'object' ? project.dependencies.sources : {};
+  project.dependencies.targets = project.dependencies.targets && typeof project.dependencies.targets === 'object' ? project.dependencies.targets : {};
+  project.dependencies.volumes = project.dependencies.volumes && typeof project.dependencies.volumes === 'object' ? project.dependencies.volumes : {};
+
+  const inferVolumeName = wadName => {
+    const prefix = (String(wadName || '').match(/^(\d+)-/) || [])[1];
+    if (!prefix) return null;
+    const candidates = [`${prefix}.vol`, `${prefix.padStart(2, '0')}.vol`];
+    for (const candidate of candidates) {
+      const match = Object.keys(project.vols).find(name => String(name).toLowerCase() === candidate.toLowerCase());
+      if (match) return match;
+    }
+    return candidates[1];
+  };
+  const legacyVolumeBytes = volumeName => {
+    if (!volumeName) return null;
+    const entry = Object.entries(project.vols).find(([name]) => String(name).toLowerCase() === String(volumeName).toLowerCase());
+    const value = entry && Number(entry[1]);
+    return Number.isSafeInteger(value) && value > 0 ? value : null;
+  };
+  const sourceRecord = (wadName, className, use = 'cross-level-copy') => {
+    if (!wadName || typeof wadName !== 'string') return null;
+    const sources = project.dependencies.sources, prior = sources[wadName] && typeof sources[wadName] === 'object' ? sources[wadName] : {};
+    const classes = new Set([...(Array.isArray(prior.classes) ? prior.classes : []), ...(className ? [String(className)] : [])]);
+    const vol = prior.vol || project.wads[wadName]?.vol || project.scripts[wadName]?.vol || inferVolumeName(wadName);
+    const legacyWad = project.wads[wadName] || project.scripts[wadName] || {};
+    const lcsFingerprint = prior.lcsFingerprint || legacyWad.fp || null;
+    const bytes = prior.legacyVolumeBytes || legacyVolumeBytes(vol);
+    const uses = new Set([...(Array.isArray(prior.uses) ? prior.uses : []), use]);
+    sources[wadName] = {
+      ...prior, wad: wadName, vol,
+      lcsFingerprint,
+      legacyVolumeBytes: bytes || null,
+      classes: [...classes].sort(), uses: [...uses].sort(),
+      requiredForBuild: prior.requiredForBuild === true || use !== 'model-overlay',
+      avlRequired: prior.avlRequired === true ? true : (prior.avlRequired === false ? false : null),
+      legacy: prior.legacy === true || !lcsFingerprint || !prior.volumeFingerprint
+    };
+    return sources[wadName];
+  };
+  const targetRecord = (wadName, use) => {
+    if (!wadName || typeof wadName !== 'string' || isStandaloneProjectLcsTarget(wadName, project.levelModels)) return null;
+    const targets = project.dependencies.targets, prior = targets[wadName] && typeof targets[wadName] === 'object' ? targets[wadName] : {};
+    const uses = new Set([...(Array.isArray(prior.uses) ? prior.uses : []), use]);
+    const vol = prior.vol || project.wads[wadName]?.vol || project.scripts[wadName]?.vol || inferVolumeName(wadName);
+    const legacyWad = project.wads[wadName] || project.scripts[wadName] || project.textures[wadName] || project.tints[wadName] || {};
+    const fingerprint = prior.fingerprint || legacyWad.fp || null;
+    const bytes = prior.legacyVolumeBytes || legacyVolumeBytes(vol);
+    targets[wadName] = {
+      ...prior, wad: wadName, vol, fingerprint, legacyVolumeBytes: bytes || null,
+      uses: [...uses].sort(),
+      requiredForBuild: prior.requiredForBuild === true || !['model-overlay-target','custom-model-library-target'].includes(use),
+      avlRequired: prior.avlRequired === true,
+      legacy: prior.legacy === true || !fingerprint || !prior.volumeFingerprint
+    };
+    return targets[wadName];
+  };
+
+  for (const scriptName of Object.keys(project.scripts)) {
+    const script = project.scripts[scriptName] && typeof project.scripts[scriptName] === 'object' ? project.scripts[scriptName] : {};
+    script.blocks = script.blocks && typeof script.blocks === 'object' ? script.blocks : {};
+    script.sounds = script.sounds && typeof script.sounds === 'object' ? script.sounds : {};
+    project.scripts[scriptName] = script;
+    if (Object.keys(script.blocks).length || Object.keys(script.sounds).length) {
+      const target = targetRecord(scriptName, 'script-edits');
+      if (target && Object.keys(script.sounds).length) target.avlRequired = true;
+    }
+  }
+  for (const w of Object.keys(project.wads)) {
+    const record = project.wads[w] && typeof project.wads[w] === 'object' ? project.wads[w] : {};
+    record.mods = record.mods && typeof record.mods === 'object' ? record.mods : {};
+    record.adds = Array.isArray(record.adds) ? record.adds : [];
+    record.del = Array.isArray(record.del) ? record.del : [];
+    record.classes = Array.isArray(record.classes) ? record.classes : [];
+    record.music = record.music && typeof record.music === 'object' ? record.music : {};
+    record.sounds = record.sounds && typeof record.sounds === 'object' ? record.sounds : {};
+    for (const add of record.adds) {
+      if (!add || !add.from || typeof add.from.w !== 'string') continue;
+      add.sourceDependency = add.sourceDependency || add.from.w;
+      // A same-WAD placement is not an external source dependency; the target
+      // archive already contains the source entity and its script resources.
+      if (add.from.w.toLowerCase() !== w.toLowerCase()) sourceRecord(add.from.w, add.className || null);
+    }
+    for (const operation of record.classes) {
+      if (!operation || !operation.from || typeof operation.from.w !== 'string') continue;
+      operation.sourceDependency = operation.sourceDependency || operation.from.w;
+      const sameWad = operation.from.w.toLowerCase() === w.toLowerCase();
+      const dependency = sameWad ? null : sourceRecord(operation.from.w, operation.from.name || null);
+      const target = targetRecord(w, 'level-edits');
+      // Version-1 cross-level imports did not say whether the source class used
+      // audio. Until analysed, retain the paired destination AVL conservatively.
+      if (!sameWad && target && (!dependency || dependency.avlRequired !== false)) target.avlRequired = true;
+    }
+    targetRecord(w, 'level-edits');
+    project.wads[w] = record;
+  }
+  for (const [targetWad, overlay] of Object.entries(project.models)) {
+    targetRecord(targetWad, 'model-overlay-target');
+    if (overlay && typeof overlay === 'object') for (const [key, entry] of Object.entries(overlay)) {
+      if (!entry || typeof entry !== 'object' || key === 'fingerprint') continue;
+      const values = [entry, ...(Array.isArray(entry.more) ? entry.more : [])];
+      for (const value of values) if (value && typeof value.w === 'string') sourceRecord(value.w, null, 'model-overlay');
+    }
+  }
+  for (const [targetWad, record] of Object.entries(project.customModels)) {
+    const custom = record && typeof record === 'object' ? record : {};
+    custom.assets = Array.isArray(custom.assets) ? custom.assets : [];
+    custom.instances = Array.isArray(custom.instances) ? custom.instances : [];
+    targetRecord(targetWad, custom.instances.length ? 'custom-model-target' : 'custom-model-library-target');
+    project.customModels[targetWad] = custom;
+  }
+  for (const record of project.levelModels) if (record && typeof record === 'object') {
+    const targetLcm = String(record.targetLcm || '').trim();
+    if (targetLcm) {
+      targetRecord(targetLcm, 'level-model-target');
+      const needsLcs = record.buildMode !== 'native-static' || record.placementMode !== 'world';
+      if (needsLcs) targetRecord(targetLcm.replace(/\.LCM$/i, '.LCS'), 'level-model-paired-lcs');
+    }
+    const cleanDonorLcm = String(record.cleanDonorLcm || '').trim();
+    if (cleanDonorLcm) {
+      targetRecord(cleanDonorLcm, 'level-model-clean-donor');
+      targetRecord(cleanDonorLcm.replace(/\.LCM$/i, '.LCS'), 'level-model-clean-donor-paired-lcs');
+    }
+    if (String(record.standaloneId || '').trim()) {
+      const volume = record.targetVol || (String(record.standaloneId).slice(0, 2) + '.vol');
+      const prior = project.dependencies.volumes[volume] || {};
+      project.dependencies.volumes[volume] = { ...prior, volume, legacyVolumeBytes: prior.legacyVolumeBytes || legacyVolumeBytes(volume), uses: [...new Set([...(prior.uses || []), 'standalone-level-model'])].sort(), requiredForBuild: true, legacy: prior.legacy === true || !prior.fingerprint };
+    }
+  }
+  const pcConfig = project.playerCharacter || {};
+  if (pcConfig.enabled) {
+    if (pcConfig.profile === 'twikki' && (pcConfig.replaceMain || pcConfig.replaceEyeball)) targetRecord('30-00.LCS', 'playable-character-template');
+    const nativeProfile = playableCharacterProfiles[pcConfig.profile];
+    if (nativeProfile && nativeProfile.wad) {
+      const source = sourceRecord(nativeProfile.wad, null, 'playable-character-source');
+      if (source) source.avlRequired = false;
+    }
+    if (pcConfig.replaceMain) targetRecord('9-95.LCS', 'playable-character-target');
+    if (pcConfig.replaceEyeball) {
+      targetRecord('10-99.LCS', 'playable-character-target');
+      targetRecord('70-99.LCS', 'playable-character-target');
+    }
+  }
+  for (const w of Object.keys(project.textures)) {
+    const record = project.textures[w] && typeof project.textures[w] === 'object' ? project.textures[w] : {};
+    record.ops = Array.isArray(record.ops) ? record.ops : [];
+    project.textures[w] = record;
+    if (record.ops.length) targetRecord(w, 'texture-replacements');
+  }
+  for (const w of Object.keys(project.tints)) {
+    const record = project.tints[w] && typeof project.tints[w] === 'object' ? project.tints[w] : {};
+    record.inst = record.inst && typeof record.inst === 'object' ? record.inst : {};
+    project.tints[w] = record;
+    if (Object.keys(record.inst).length) targetRecord(w, 'colour-tints');
+  }
+
+  // A dependency record is useful only while some persisted project feature
+  // actually refers to it. Drop stale preview probes and old dry-run residue
+  // during migration, not only on the next Save/Build action.
+  const liveSources = new Set(), liveTargets = new Set(), liveVolumes = new Set();
+  for (const [targetWad, record] of Object.entries(project.wads)) {
+    const mods = Object.values(record.mods || {}).some(m => m && (
+      (Array.isArray(m.d) && m.d.some(Number)) || m.dy || m.dp || m.dr || Object.keys(m.regs || {}).length ||
+      (m.lk && m.lk.length) || Object.keys(m.texts || {}).length || Object.keys(m.sounds || {}).length ||
+      !!m.trigger || !!m.path || !!m.classAlias || !!m.classClone
+    ));
+    const active = mods || record.adds.length || record.del.length || record.classes.length || Object.keys(record.music).length || Object.keys(record.sounds).length;
+    if (active && !isStandaloneProjectLcsTarget(targetWad, project.levelModels)) liveTargets.add(targetWad);
+    for (const add of record.adds) if (add && add.from && add.from.w && add.from.w.toLowerCase() !== targetWad.toLowerCase()) liveSources.add(add.from.w);
+    for (const operation of record.classes) if (operation && operation.from && operation.from.w && operation.from.w.toLowerCase() !== targetWad.toLowerCase()) liveSources.add(operation.from.w);
+  }
+  for (const [targetWad, overlay] of Object.entries(project.models)) {
+    liveTargets.add(targetWad);
+    for (const [key, entry] of Object.entries(overlay || {})) if (entry && typeof entry === 'object' && key !== 'fingerprint') {
+      for (const model of [entry, ...(Array.isArray(entry.more) ? entry.more : [])]) if (model && model.w) liveSources.add(model.w);
+    }
+  }
+  for (const [targetWad, record] of Object.entries(project.customModels)) if ((record.assets || []).length || (record.instances || []).length) liveTargets.add(targetWad);
+  for (const [targetWad, record] of Object.entries(project.scripts)) if (Object.keys(record.blocks || {}).length || Object.keys(record.sounds || {}).length) liveTargets.add(targetWad);
+  for (const [targetWad, record] of Object.entries(project.textures)) if (record.ops.length) liveTargets.add(targetWad);
+  for (const [targetWad, record] of Object.entries(project.tints)) if (Object.keys(record.inst).length) liveTargets.add(targetWad);
+  for (const record of project.levelModels) if (record && typeof record === 'object') {
+    const targetLcm = String(record.targetLcm || '').trim();
+    if (targetLcm) {
+      liveTargets.add(targetLcm);
+      if (record.buildMode !== 'native-static' || record.placementMode !== 'world') liveTargets.add(targetLcm.replace(/\.LCM$/i, '.LCS'));
+    }
+    const cleanDonorLcm = String(record.cleanDonorLcm || '').trim();
+    if (cleanDonorLcm) {
+      liveTargets.add(cleanDonorLcm);
+      liveTargets.add(cleanDonorLcm.replace(/\.LCM$/i, '.LCS'));
+    }
+    if (String(record.standaloneId || '').trim()) liveVolumes.add(record.targetVol || (String(record.standaloneId).slice(0, 2) + '.vol'));
+  }
+  if (pcConfig.enabled) {
+    pcConfig.discoveredWads = Array.isArray(pcConfig.discoveredWads) ? [...new Set(pcConfig.discoveredWads.filter(w => typeof w === 'string' && w.trim()))] : [];
+    for (const wadName of pcConfig.discoveredWads) { targetRecord(wadName, 'playable-character-discovered-target'); liveTargets.add(wadName); }
+    if (pcConfig.profile === 'twikki' && (pcConfig.replaceMain || pcConfig.replaceEyeball)) liveTargets.add('30-00.LCS');
+    const nativeProfile = playableCharacterProfiles[pcConfig.profile];
+    if (nativeProfile && nativeProfile.wad) liveSources.add(nativeProfile.wad);
+    if (pcConfig.replaceMain) liveTargets.add('9-95.LCS');
+    if (pcConfig.replaceEyeball) { liveTargets.add('10-99.LCS'); liveTargets.add('70-99.LCS'); }
+    // The head-visibility patch scans 20.vol for LCS helper classes. Keep that
+    // clean base archive as an explicit dependency so export/import/build all
+    // scan the same complete set rather than quietly producing partial mods.
+    if (pcConfig.hideHead !== false) {
+      const volume = '20.vol', prior = project.dependencies.volumes[volume] || {};
+      liveVolumes.add(volume);
+      project.dependencies.volumes[volume] = {
+        ...prior, volume,
+        uses: [...new Set([...(prior.uses || []), 'playable-character-head-scan'])].sort(),
+        requiredForBuild: true,
+        legacy: prior.legacy === true || !prior.fingerprint
+      };
+    }
+  }
+  project.dependencies.sources = Object.fromEntries(Object.entries(project.dependencies.sources).filter(([wad]) => liveSources.has(wad)));
+  project.dependencies.targets = Object.fromEntries(Object.entries(project.dependencies.targets).filter(([wad]) => liveTargets.has(wad)));
+  project.dependencies.volumes = Object.fromEntries(Object.entries(project.dependencies.volumes).filter(([volume]) => liveVolumes.has(volume)));
+
+  project.playerCharacter = { ...{enabled:false,profile:'twikki',replaceMain:true,replaceEyeball:true,hideHead:true,customFillAllSkinSlots:true,customFillAllSkinSlotsExplicit:false}, ...(project.playerCharacter && typeof project.playerCharacter === 'object' ? project.playerCharacter : {}) };
+  if (project.playerCharacter.customFillAllSkinSlotsExplicit !== true) project.playerCharacter.customFillAllSkinSlots = true;
+  project.playerCharacter.discoveredWads = project.playerCharacter.enabled && Array.isArray(project.playerCharacter.discoveredWads)
+    ? [...new Set(project.playerCharacter.discoveredWads.filter(w => typeof w === 'string' && w.trim()))]
+    : [];
+  project.v = CURRENT_PROJECT_VERSION;
+  return project;
+}
+
 export function installProjectManager({
   Viewer, EC, IA,
   getProject, setProject,
   isVol, getWad, volOf, getVolName, loadedVols,
   buildScriptWadsFp, sndPlan, avlLoad, avlOk, vbase, getAvl,
-  sourceClass, unzero, playableCharacter = null, onProjectLoaded = () => {}
+  sourceClass, unzero, playableCharacter = null, playableCharacterProfiles = {}, onProjectLoaded = () => {}, ensureProjectDependencies = async () => {}, ensurePatchBaseArchives = async () => ({volumes:0,avls:0})
 }) {
   const $ = id => Viewer.$(id);
+  function applyClassCloneParameterEdits(A, B, cloneMods, cloneBlockMaps, wadName, scriptBlocks) {
+    const cloneEntries = [...(cloneMods || [])].filter(([, mod]) => mod && mod.classClone && mod.classClone.id);
+    if (!cloneEntries.length) return [];
+    if (!IA || typeof IA.wadCtx !== 'function') throw wadName + ': script-class clone processing is unavailable in this editor build';
+    const ctx = IA.wadCtx(A, B), edits = scriptBlocks || new Map(), soundRecords = [];
+    for (const [, mod] of cloneEntries) {
+      const clone = mod && mod.classClone;
+      if (!clone || !clone.id) continue;
+      const blockMap = cloneBlockMaps && cloneBlockMaps[String(clone.id)];
+      if (!blockMap || !Object.keys(blockMap).length) throw wadName + ': unique class ' + (clone.alias || clone.id) + ' was not copied into the build';
+      const grouped = new Map(), paramOverrides = clone.paramOverrides || {};
+      for (const [key, token] of Object.entries(paramOverrides)) {
+        // Step 230 accidentally stored null for every untouched parameter
+        // (the short-circuit result of `inherited && ...`). Older project JSON
+        // can still contain those entries. They are not edits: discard them so
+        // the copied bytecode remains byte-for-byte intact instead of asking
+        // the assembler to emit an impossible `mov rN, null` instruction.
+        if (token == null || String(token).trim().toLowerCase() === 'null') {
+          delete paramOverrides[key];
+          continue;
+        }
+        const m = /^(\d+):(\d+)$/.exec(key);
+        if (!m) throw wadName + ': malformed parameter override key ' + key + ' in ' + clone.alias;
+        const sourceBlock = Number(m[1]), index = Number(m[2]), targetBlock = Number(blockMap[String(sourceBlock)]);
+        if (!Number.isInteger(targetBlock) || targetBlock < 1) throw wadName + ': source code block 0x' + sourceBlock.toString(16) + ' was not mapped for ' + clone.alias;
+        let group = grouped.get(targetBlock);
+        if (!group) {
+          const block = ctx.blocks.find(x => x[0] === targetBlock);
+          if (!block) throw wadName + ': cloned code block 0x' + targetBlock.toString(16) + ' is missing';
+          const decoded = IA.decodeBlock(A, targetBlock, block[1], ctx.rel);
+          if (decoded.errs.length) throw wadName + ': cloned code block 0x' + targetBlock.toString(16) + ': ' + decoded.errs[0];
+          const text = IA.fmtBlock(A, targetBlock, block[1], ctx.rel, null, IA.extTargets(ctx));
+          const parsed = IA.parseBlockText(text), items = parsed.items.filter(x => x.ln), lines = text.split(/\r?\n/);
+          if (items.length !== decoded.ins.length) throw wadName + ': cloned instruction count does not match its formatted block';
+          group = { block, decoded, items, lines, changed: false };
+          grouped.set(targetBlock, group);
+        }
+        const line = group.items[index], instruction = group.decoded.ins[index];
+        if (!line || !instruction || !line.ln || !['mov','fmov'].includes(line.ln.mn) || line.ln.ops.length !== 2) throw wadName + ': cloned parameter instruction ' + index + ' in ' + clone.alias + ' is no longer a direct literal load';
+        line.ln.ops[1] = String(token);
+        const raw = group.lines[line.li] || '', commentAt = raw.indexOf(';'), comment = commentAt >= 0 ? raw.slice(commentAt) : '', indent = (/^\s*/.exec(raw) || [''])[0];
+        const notes = Object.entries(line.ln.notes || {}).map(([k, v]) => '{' + k + '=' + v + '}').join('');
+        group.lines[line.li] = indent + line.ln.mn.padEnd(13) + ' ' + line.ln.ops.join(', ') + notes + (comment ? ' ' + comment : '');
+        group.changed = true;
+      }
+      for (const [targetBlock, group] of grouped) {
+        if (!group.changed) continue;
+        const text = group.lines.join('\n'), assembled = IA.assembleBlock(text, targetBlock);
+        if (assembled.insnOffs.length !== group.decoded.ins.length) throw wadName + ': unique class edit changed the instruction count in block 0x' + targetBlock.toString(16);
+        edits.set(targetBlock, text);
+      }
+      for (const [key, sound] of Object.entries(clone.soundOverrides || {})) {
+        if (!sound || !sound.customId) continue;
+        const m = /^(\d+):(\d+)$/.exec(key);
+        if (!m) throw wadName + ': malformed sound override key ' + key + ' in ' + clone.alias;
+        const sourceBlock = Number(m[1]), index = Number(m[2]), targetBlock = Number(blockMap[String(sourceBlock)]), block = ctx.blocks.find(x => x[0] === targetBlock);
+        if (!Number.isInteger(targetBlock) || !block) throw wadName + ': cloned sound block for ' + clone.alias + ' is missing';
+        const decoded = IA.decodeBlock(A, targetBlock, block[1], ctx.rel), instruction = decoded.ins[index];
+        if (!instruction) throw wadName + ': cloned sound instruction ' + index + ' for ' + clone.alias + ' is missing';
+        soundRecords.push({ sourceOff: instruction.off, customId: String(sound.customId), kind: sound.kind || '' });
+      }
+    }
+    return soundRecords;
+  }
+
+  function linkScriptSoundImports(A, B, records, handles, wadName, scriptBlocks) {
+    // Imported sounds are ordinary project script edits, so merge their direct
+    // handle operands into the same block-text map as Script-tab edits and tint
+    // prologues. Relink exactly once after all three sources have been combined.
+    const byBlock = new Map(), c = IA.wadCtx(A, B), edits = scriptBlocks || new Map();
+    for (const record of records) {
+      const sourceOff = Number(record.sourceOff), customId = String(record.customId || ''), handleOff = handles && handles[customId];
+      if (!Number.isInteger(sourceOff) || sourceOff < 0) throw wadName + ': script sound import has an invalid source instruction address';
+      if (!Number.isInteger(handleOff) || handleOff < 1) throw wadName + ': custom sound ' + customId + ' did not receive a registered sound handle';
+      const found = IA.blockOf(c, sourceOff);
+      if (!found) throw wadName + ': script sound instruction @' + sourceOff.toString(16) + ' is no longer inside a code block; restore the original block structure before building';
+      const [p, n] = found;
+      let group = byBlock.get(p);
+      if (!group) {
+        const decoded = IA.decodeBlock(A, p, n, c.rel);
+        if (decoded.errs.length) throw wadName + ': cannot decode script block @' + p.toString(16) + ': ' + decoded.errs[0];
+        const index = decoded.ins.findIndex(ins => ins.off === sourceOff);
+        if (index < 0) throw wadName + ': script sound instruction @' + sourceOff.toString(16) + ' is missing from its block';
+        const text = edits.has(p) ? edits.get(p) : IA.fmtBlock(A, p, n, c.rel, null, IA.extTargets(c));
+        const parsed = IA.parseBlockText(text), assembled = IA.assembleBlock(text), items = parsed.items.filter(item => item.ln), lines = text.split(/\r?\n/);
+        if (!items[index] || assembled.insnOffs[index] !== sourceOff) throw wadName + ': script sound block @' + p.toString(16) + ' has structural edits that moved the selected instruction; remove the imported sound or restore the original instruction order';
+        group = { p, n, decoded, assembled, items, lines, changes: new Map() };
+        byBlock.set(p, group);
+      }
+      const index = group.decoded.ins.findIndex(ins => ins.off === sourceOff), line = group.items[index];
+      if (!line || !line.ln || line.ln.mn !== 'mov' || line.ln.ops.length !== 2) throw wadName + ': script sound source @' + sourceOff.toString(16) + ' is no longer a direct pointer load';
+      group.changes.set(index, { line, handleOff, customId });
+    }
+    for (const [p, group] of byBlock) {
+      for (const [index, change] of group.changes) {
+        const ln = change.line.ln;
+        ln.ops[1] = '&A[0x' + Number(change.handleOff).toString(16) + ']';
+        const raw = group.lines[change.line.li] || '', commentAt = raw.indexOf(';'), comment = commentAt >= 0 ? raw.slice(commentAt) : '', indent = (/^\s*/.exec(raw) || [''])[0];
+        const notes = Object.entries(ln.notes || {}).map(([k, v]) => '{' + k + '=' + v + '}').join('');
+        group.lines[change.line.li] = indent + ln.mn.padEnd(13) + ' ' + ln.ops.join(', ') + notes + (comment ? ' ' + comment : '');
+      }
+      const text = group.lines.join('\n'), assembled = IA.assembleBlock(text);
+      if (assembled.insnOffs.length !== group.decoded.ins.length) throw wadName + ': linking imported script sound changed the instruction count';
+      edits.set(p, text);
+    }
+    return edits;
+  }
+
   // Build snapshots stay in memory for this editor session so the user can
   // compare None and Box outputs without uploading or installing Node.js.
   const collisionDiagnosticBuilds = new Map();
 
   function normalizeProject(j) {
-    j.models = j.models || {};
-    j.scripts = j.scripts || {};
-    j.prefabs = Array.isArray(j.prefabs) ? j.prefabs : [];
-    j.levelModels = Array.isArray(j.levelModels) ? j.levelModels : [];
-    for (const model of j.levelModels) if (model && typeof model === 'object') delete model.skyEnvironmentSourceLcs; // Step 178: sky source is always the selected donor's paired LCS.
-    j.wads = j.wads || {};
-    j.textures = j.textures || {};
-    j.tints = j.tints || {};
-    j.audioAssets = j.audioAssets || {};
-    j.display = j.display || {};
-    j.playerCharacter = {...{enabled:false,profile:'twikki',replaceMain:true,replaceEyeball:true,hideHead:true,customFillAllSkinSlots:true,customFillAllSkinSlotsExplicit:false}, ...(j.playerCharacter && typeof j.playerCharacter === 'object' ? j.playerCharacter : {})};
-    if (j.playerCharacter.customFillAllSkinSlotsExplicit !== true) j.playerCharacter.customFillAllSkinSlots = true;
-    j.customModels = j.customModels && typeof j.customModels === 'object' ? j.customModels : {};
-    for (const w in j.customModels) { const C = j.customModels[w] && typeof j.customModels[w] === 'object' ? j.customModels[w] : {}; C.assets = Array.isArray(C.assets) ? C.assets : []; C.instances = Array.isArray(C.instances) ? C.instances : []; j.customModels[w] = C; }
-    for (const w in j.tints) j.tints[w].inst = j.tints[w].inst || {};
-    for (const w in j.textures) j.textures[w].ops = Array.isArray(j.textures[w].ops) ? j.textures[w].ops : [];
-    for (const w in j.wads) {
-      j.wads[w].mods = j.wads[w].mods || {};
-      j.wads[w].adds = j.wads[w].adds || [];
-      j.wads[w].music = j.wads[w].music || {};
-    }
-    return j;
+    return migrateProjectData(j, playableCharacterProfiles);
   }
 
   // Open a project from the editor's project picker.
@@ -106,9 +470,54 @@ export function installProjectManager({
       setProject(normalizeProject(j));
       onProjectLoaded();
       Viewer.refresh();
-      $('ed_sum').textContent = 'project loaded: ' + f.name + ' (apply to levels you load later by loading them again)';
+      $('ed_sum').textContent = projectLoadSummary(f.name);
     } catch (x) {
       $('ed_sum').textContent = 'open failed: ' + x;
+    }
+    e.target.value = '';
+  };
+
+  // Apply a distributed recipe only after the container, project digest and
+  // every required clean base VOL/AVL have been verified. Existing Build then
+  // creates new local .patched.vol/.patched.avl outputs exactly as for a
+  // project opened from JSON; retail source files are never edited in place.
+  const patchFileInput = $('ed_patch_pf');
+  if (patchFileInput) patchFileInput.onchange = async e => {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    try {
+      if (Number(file.size) > MAX_PATCH_FILE_BYTES) throw 'patch file exceeds the 512 MiB import limit';
+      const bytes = await file.arrayBuffer();
+      const bundle = await readPatchPackage(bytes);
+      const candidate = normalizeProject(bundle.project);
+      // Migration can restore dependency records for older schema snapshots;
+      // rerun coverage against the normalized recipe so it cannot gain an
+      // unverified target/source volume during migration.
+      validatePatchProjectArchiveCoverage(candidate, bundle.baseArchives, bundle.requirements);
+      // This callback verifies the full SHA-256 identities before registering
+      // any additional source archives in Viewer/AVL state.
+      const archiveSummary = await ensurePatchBaseArchives(bundle.baseArchives, bundle.requirements);
+      const previousProject = getProject();
+      setProject(candidate);
+      try {
+        await ensureProjectDependencies(candidate);
+        await verifyProjectDependencies();
+      } catch (error) {
+        setProject(previousProject);
+        onProjectLoaded();
+        if (Viewer.D.length) Viewer.refresh();
+        throw error;
+      }
+      onProjectLoaded();
+      if (Viewer.D.length) Viewer.refresh();
+      const baseCount = bundle.baseArchives.length;
+      const volCount = bundle.baseArchives.filter(record => record.type === 'volume').length;
+      const avlCount = bundle.baseArchives.filter(record => record.type === 'audio-volume').length;
+      $('ed_sum').textContent = 'mod patch applied: ' + bundle.manifest.name + '; verified ' + baseCount + ' clean base archive(s) (' + volCount + ' VOL, ' + avlCount + ' AVL); loaded ' + (archiveSummary && archiveSummary.loadedVolumes || 0) + ' previously missing VOL(s). The mod recipe is active in the editor. Click “build patched .vol” to create local output archives; original game files remain untouched.';
+      $('st').textContent = 'mod patch applied: ' + bundle.manifest.name;
+    } catch (error) {
+      $('ed_sum').textContent = 'mod patch could not be applied: ' + (error && error.message ? error.message : error);
+      console.error('I-Ninja mod patch import failed', error);
     }
     e.target.value = '';
   };
@@ -122,7 +531,8 @@ export function installProjectManager({
       setProject(normalizeProject(j));
       onProjectLoaded();
       if (Viewer.D.length) Viewer.refresh();
-      $('st').textContent = 'editor project loaded (' + f.name + '); load its levels to see the edits';
+      $('st').textContent = projectLoadSummary(f.name);
+      $('ed_sum').textContent = projectLoadSummary(f.name);
       return;
     }
     return originalLoadJson(f);
@@ -167,14 +577,26 @@ export function installProjectManager({
 
   function clean() {
     const PRJ = getProject(), out = {};
-    for (const w in PRJ.wads) {
-      const P = PRJ.wads[w], mods = {};
-      for (const k in P.mods) if (unzero(P.mods[k])) mods[k] = P.mods[k];
+    for (const w in PRJ.wads || {}) {
+      const P = PRJ.wads[w] || {}, mods = {};
+      for (const k in P.mods || {}) if (unzero(P.mods[k])) mods[k] = P.mods[k];
+      const adds = Array.isArray(P.adds) ? P.adds : [];
       const del = [...new Set(P.del || [])].sort((a,b) => a-b);
       const music = Object.fromEntries(Object.entries(P.music || {}).filter(([,id]) => !!id));
-      const classes = (P.classes || []).filter(k => P.adds.some(a => a.from.w === k.from.w && sourceClass(a) === k.from.name));
-      if (Object.keys(mods).length || P.adds.length || del.length || Object.keys(music).length) {
-        out[w] = {vol: volOf(w) || P.vol, mods, adds: P.adds, del, classes, music, fp: P.fp};
+      const sounds = Object.fromEntries(Object.entries(P.sounds || {}).filter(([,id]) => !!id));
+      const cloneIds = new Set(Object.values(mods).map(m => m && m.classClone && String(m.classClone.id)).filter(Boolean));
+      // Never resolve a copied object's class through the live source file here:
+      // the source level is commonly closed when a project is re-saved. New
+      // records carry className/sourceDependency; legacy records conservatively
+      // retain every import operation from a source WAD still referenced by an add.
+      const classes = (P.classes || []).filter(k => {
+        if (k && k.cloneId && cloneIds.has(String(k.cloneId))) return true;
+        if (!k || !k.from || !k.from.w) return false;
+        return adds.some(a => a && a.from && a.from.w === k.from.w
+          && (!a.className || !k.from.name || a.className === k.from.name));
+      });
+      if (Object.keys(mods).length || adds.length || del.length || classes.length || Object.keys(music).length || Object.keys(sounds).length) {
+        out[w] = {vol: volOf(w) || P.vol, mods, adds, del, classes, music, sounds, fp: P.fp};
       }
     }
     return out;
@@ -230,21 +652,508 @@ export function installProjectManager({
     return out;
   }
 
+  const volumeFingerprintCache = new Map();
+  function loadedVolumeFingerprint(wadName) {
+    const file = (Viewer.files || []).find(f => String(f.name).toLowerCase() === String(wadName).toLowerCase());
+    if (!file || !file.buf || !file.vol || typeof EC.fnv !== 'function') return null;
+    const key = String(file.vol).toLowerCase(), cached = volumeFingerprintCache.get(key);
+    if (cached && cached.buf === file.buf) return cached.value;
+    const value = { bytes: file.buf.byteLength, hash: EC.fnv(new Uint8Array(file.buf)) };
+    volumeFingerprintCache.set(key, { buf: file.buf, value });
+    return value;
+  }
+  function currentWadFingerprint(wadName) {
+    const g = getWad(wadName);
+    if (!g || !g.A || !g.B || typeof EC.fnv !== 'function') return null;
+    return { A: EC.fnv(g.A), B: EC.fnv(g.B) };
+  }
+  function ensureDependencyTables() {
+    const project = getProject();
+    project.dependencies = project.dependencies && typeof project.dependencies === 'object' ? project.dependencies : {};
+    project.dependencies.sources = project.dependencies.sources && typeof project.dependencies.sources === 'object' ? project.dependencies.sources : {};
+    project.dependencies.targets = project.dependencies.targets && typeof project.dependencies.targets === 'object' ? project.dependencies.targets : {};
+    project.dependencies.volumes = project.dependencies.volumes && typeof project.dependencies.volumes === 'object' ? project.dependencies.volumes : {};
+    return project.dependencies;
+  }
+  function mergeUse(record, use) {
+    record.uses = [...new Set([...(Array.isArray(record.uses) ? record.uses : []), use].filter(Boolean))].sort();
+  }
+  function captureSourceFingerprint(wadName, classNames = [], use = 'cross-level-copy') {
+    const deps = ensureDependencyTables(), key = String(wadName || ''), prior = deps.sources[key] || {};
+    const file = (Viewer.files || []).find(f => String(f.name).toLowerCase() === key.toLowerCase());
+    const actualVolume = file && file.vol || null, expectedVolume = prior.vol || null;
+    if (actualVolume && expectedVolume && String(actualVolume).toLowerCase() !== String(expectedVolume).toLowerCase()) {
+      throw 'source ' + key + ' was loaded from ' + actualVolume + ', but this project expects ' + expectedVolume;
+    }
+    const fingerprint = currentWadFingerprint(key), volumeFingerprint = loadedVolumeFingerprint(key);
+    const project = getProject(), legacySource = project.wads && project.wads[key] || project.scripts && project.scripts[key] || {};
+    const expectedLcsFingerprint = prior.lcsFingerprint || legacySource.fp || null;
+    const expectedVolumeBytes = prior.legacyVolumeBytes || (() => { const entry = Object.entries(project.vols || {}).find(([name]) => String(name).toLowerCase() === String(expectedVolume || actualVolume || '').toLowerCase()); const n = entry && Number(entry[1]); return Number.isSafeInteger(n) && n > 0 ? n : null; })();
+    if (expectedLcsFingerprint && fingerprint && (expectedLcsFingerprint.A !== fingerprint.A || expectedLcsFingerprint.B !== fingerprint.B)) {
+      throw 'source level ' + key + ' does not match the copy saved in this project';
+    }
+    if (prior.volumeFingerprint && volumeFingerprint && (prior.volumeFingerprint.bytes !== volumeFingerprint.bytes || prior.volumeFingerprint.hash !== volumeFingerprint.hash)) {
+      throw 'source volume ' + (actualVolume || expectedVolume || key) + ' does not match the copy saved in this project';
+    }
+    if (!prior.volumeFingerprint && expectedVolumeBytes && volumeFingerprint && expectedVolumeBytes !== volumeFingerprint.bytes) {
+      throw 'source volume ' + (actualVolume || expectedVolume || key) + ' has a different size from the volume recorded in this legacy project';
+    }
+    const prefix = (key.match(/^(\d+)-/) || [])[1];
+    const classes = new Set([...(prior.classes || []), ...classNames.filter(Boolean).map(String)]);
+    let avlRequired = prior.avlRequired;
+    if (avlRequired == null && fingerprint && classes.size && typeof EC.classReports === 'function') {
+      try {
+        const sourceWad = getWad(key), reports = sourceWad && EC.classReports(sourceWad.A, sourceWad.B);
+        if (reports) {
+          let fullyResolved = true, requiresAudio = false;
+          const pending = [...classes], seen = new Set();
+          while (pending.length) {
+            const className = pending.shift();
+            if (!className || seen.has(className)) continue;
+            seen.add(className);
+            const report = reports[className];
+            if (!report) { fullyResolved = false; continue; }
+            if (Number(report.kinds && report.kinds.sound) > 0) requiresAudio = true;
+            for (const dependency of report.classes || []) if (!seen.has(dependency)) pending.push(dependency);
+          }
+          if (fullyResolved) avlRequired = requiresAudio;
+        }
+      } catch (e) { /* leave unknown; legacy build preflight stays conservative */ }
+    }
+    const record = {
+      ...prior, wad: key, vol: actualVolume || expectedVolume || (prefix ? prefix + '.vol' : null),
+      lcsFingerprint: expectedLcsFingerprint || fingerprint || null,
+      volumeFingerprint: prior.volumeFingerprint || volumeFingerprint || null,
+      legacyVolumeBytes: expectedVolumeBytes || null,
+      classes: [...classes].sort(), avlRequired: avlRequired == null ? null : !!avlRequired,
+      requiredForBuild: prior.requiredForBuild === true || use !== 'model-overlay',
+      legacy: prior.legacy === true || !(expectedLcsFingerprint || fingerprint) || !(prior.volumeFingerprint || volumeFingerprint),
+    };
+    mergeUse(record, use);
+    deps.sources[key] = record;
+    return record;
+  }
+  function captureTargetFingerprint(wadName, use = 'project-target') {
+    const project = getProject(), key = String(wadName || '');
+    if (isStandaloneProjectLcsTarget(key, project.levelModels)) return null;
+    const deps = ensureDependencyTables(), prior = deps.targets[key] || {};
+    const file = (Viewer.files || []).find(f => String(f.name).toLowerCase() === key.toLowerCase());
+    const actualVolume = file && file.vol || null, expectedVolume = prior.vol || null;
+    if (actualVolume && expectedVolume && String(actualVolume).toLowerCase() !== String(expectedVolume).toLowerCase()) {
+      throw 'destination ' + key + ' was loaded from ' + actualVolume + ', but this project expects ' + expectedVolume;
+    }
+    const fingerprint = currentWadFingerprint(key), volumeFingerprint = loadedVolumeFingerprint(key);
+    const legacyTarget = project.wads && project.wads[key] || project.scripts && project.scripts[key] || project.textures && project.textures[key] || project.tints && project.tints[key] || {};
+    const expectedFingerprint = prior.fingerprint || legacyTarget.fp || null;
+    const expectedVolumeBytes = prior.legacyVolumeBytes || (() => { const entry = Object.entries(project.vols || {}).find(([name]) => String(name).toLowerCase() === String(expectedVolume || actualVolume || '').toLowerCase()); const n = entry && Number(entry[1]); return Number.isSafeInteger(n) && n > 0 ? n : null; })();
+    if (expectedFingerprint && fingerprint && (expectedFingerprint.A !== fingerprint.A || expectedFingerprint.B !== fingerprint.B)) {
+      throw 'destination level ' + key + ' does not match the base data recorded in this project';
+    }
+    if (prior.volumeFingerprint && volumeFingerprint && (prior.volumeFingerprint.bytes !== volumeFingerprint.bytes || prior.volumeFingerprint.hash !== volumeFingerprint.hash)) {
+      throw 'destination volume ' + (actualVolume || expectedVolume || key) + ' does not match the base data recorded in this project';
+    }
+    if (!prior.volumeFingerprint && expectedVolumeBytes && volumeFingerprint && expectedVolumeBytes !== volumeFingerprint.bytes) {
+      throw 'destination volume ' + (actualVolume || expectedVolume || key) + ' has a different size from the volume recorded in this legacy project';
+    }
+    const prefix = (key.match(/^(\d+)-/) || [])[1];
+    const record = {
+      ...prior, wad: key, vol: actualVolume || expectedVolume || (prefix ? prefix + '.vol' : null),
+      fingerprint: expectedFingerprint || fingerprint || null,
+      volumeFingerprint: prior.volumeFingerprint || volumeFingerprint || null,
+      legacyVolumeBytes: expectedVolumeBytes || null,
+      requiredForBuild: prior.requiredForBuild === true || !['model-overlay-target','custom-model-library-target'].includes(use),
+      avlRequired: prior.avlRequired === true,
+      legacy: prior.legacy === true || !(expectedFingerprint || fingerprint) || !(prior.volumeFingerprint || volumeFingerprint)
+    };
+    mergeUse(record, use);
+    deps.targets[key] = record;
+    return record;
+  }
+  function captureProjectFingerprints(cleanWads = clean(), scriptWads = buildScriptWadsFp(), textureWads = texturesFp(), tintWads = tintsFp()) {
+    const PRJ = getProject(), deps = ensureDependencyTables();
+    const sourceRefs = new Map(), targetRefs = new Map(), targetAvl = new Set(), liveVolumes = new Set();
+    const addSource = (wadName, use, className = null) => {
+      if (!wadName) return;
+      const key = String(wadName), prior = sourceRefs.get(key) || { uses: new Set(), classes: new Set() };
+      prior.uses.add(use); if (className) prior.classes.add(String(className));
+      sourceRefs.set(key, prior);
+    };
+    const addTarget = (wadName, use, needsAvl = false) => {
+      if (!wadName || isStandaloneProjectLcsTarget(wadName, PRJ.levelModels)) return;
+      const key = String(wadName), uses = targetRefs.get(key) || new Set();
+      uses.add(use); targetRefs.set(key, uses);
+      if (needsAvl) targetAvl.add(key);
+    };
+
+    for (const [targetWad, record] of Object.entries(cleanWads || {})) {
+      addTarget(targetWad, 'level-edits', Object.keys(record.music || {}).length > 0 || Object.keys(record.sounds || {}).length > 0);
+      captureTargetFingerprint(targetWad, 'level-edits');
+      for (const add of record.adds || []) if (add && add.from && add.from.w && String(add.from.w).toLowerCase() !== String(targetWad).toLowerCase()) {
+        const source = captureSourceFingerprint(add.from.w, add.className ? [add.className] : [], 'cross-level-copy');
+        addSource(add.from.w, 'cross-level-copy', add.className || null);
+        if (source.avlRequired !== false) targetAvl.add(targetWad);
+      }
+      for (const operation of record.classes || []) if (operation && operation.from && operation.from.w && String(operation.from.w).toLowerCase() !== String(targetWad).toLowerCase()) {
+        const source = captureSourceFingerprint(operation.from.w, operation.from.name ? [operation.from.name] : [], 'class-import');
+        addSource(operation.from.w, 'class-import', operation.from.name || null);
+        if (source.avlRequired !== false) targetAvl.add(targetWad);
+      }
+    }
+    for (const [targetWad, overlay] of Object.entries(PRJ.models || {})) {
+      addTarget(targetWad, 'model-overlay-target');
+      captureTargetFingerprint(targetWad, 'model-overlay-target');
+      for (const [key, entry] of Object.entries(overlay || {})) {
+        if (!entry || typeof entry !== 'object' || key === 'fingerprint') continue;
+        for (const model of [entry, ...(Array.isArray(entry.more) ? entry.more : [])]) if (model && model.w) {
+          addSource(model.w, 'model-overlay');
+          captureSourceFingerprint(model.w, [], 'model-overlay');
+        }
+      }
+    }
+    for (const [targetWad, record] of Object.entries(PRJ.customModels || {})) {
+      const hasInstances = !!(record && Array.isArray(record.instances) && record.instances.length);
+      const use = hasInstances ? 'custom-model-target' : 'custom-model-library-target';
+      addTarget(targetWad, use);
+      captureTargetFingerprint(targetWad, use);
+    }
+    for (const [targetWad, record] of Object.entries(scriptWads || {})) {
+      const needsAvl = Object.keys(record.sounds || {}).length > 0;
+      addTarget(targetWad, 'script-edits', needsAvl);
+      captureTargetFingerprint(targetWad, 'script-edits');
+    }
+    for (const targetWad of Object.keys(textureWads || {})) {
+      addTarget(targetWad, 'texture-replacements');
+      captureTargetFingerprint(targetWad, 'texture-replacements');
+    }
+    for (const targetWad of Object.keys(tintWads || {})) {
+      addTarget(targetWad, 'colour-tints');
+      captureTargetFingerprint(targetWad, 'colour-tints');
+    }
+    for (const record of PRJ.levelModels || []) if (record) {
+      if (record.targetLcm) {
+        addTarget(record.targetLcm, 'level-model-target');
+        captureTargetFingerprint(record.targetLcm, 'level-model-target');
+        if (record.buildMode !== 'native-static' || record.placementMode !== 'world') {
+          const paired = String(record.targetLcm).replace(/\.LCM$/i, '.LCS');
+          addTarget(paired, 'level-model-paired-lcs');
+          captureTargetFingerprint(paired, 'level-model-paired-lcs');
+        }
+      }
+      const cleanDonorLcm = String(record.cleanDonorLcm || '').trim();
+      if (cleanDonorLcm) {
+        const cleanDonorLcs = cleanDonorLcm.replace(/\.LCM$/i, '.LCS');
+        addTarget(cleanDonorLcm, 'level-model-clean-donor');
+        captureTargetFingerprint(cleanDonorLcm, 'level-model-clean-donor');
+        addTarget(cleanDonorLcs, 'level-model-clean-donor-paired-lcs');
+        captureTargetFingerprint(cleanDonorLcs, 'level-model-clean-donor-paired-lcs');
+      }
+    }
+    const pcConfig = PRJ.playerCharacter || {};
+    if (pcConfig.enabled) {
+      const pcTargets = [];
+      if (pcConfig.profile === 'twikki' && (pcConfig.replaceMain || pcConfig.replaceEyeball)) pcTargets.push('30-00.LCS');
+      if (pcConfig.replaceMain) pcTargets.push('9-95.LCS');
+      if (pcConfig.replaceEyeball) pcTargets.push('10-99.LCS', '70-99.LCS');
+      for (const wadName of Array.isArray(pcConfig.discoveredWads) ? pcConfig.discoveredWads : []) pcTargets.push(wadName);
+      for (const wadName of pcTargets) { addTarget(wadName, pcConfig.discoveredWads?.includes(wadName) ? 'playable-character-discovered-target' : 'playable-character'); captureTargetFingerprint(wadName, pcConfig.discoveredWads?.includes(wadName) ? 'playable-character-discovered-target' : 'playable-character'); }
+      const nativeProfile = playableCharacterProfiles[pcConfig.profile];
+      if (nativeProfile && nativeProfile.wad) {
+        const source = captureSourceFingerprint(nativeProfile.wad, [], 'playable-character-source');
+        source.avlRequired = false;
+        addSource(nativeProfile.wad, 'playable-character-source');
+      }
+      if (pcConfig.hideHead !== false) {
+        const volume = '20.vol', prior = deps.volumes[volume] || {};
+        liveVolumes.add(volume);
+        const file = (Viewer.files || []).find(f => f.vol && String(f.vol).toLowerCase() === volume.toLowerCase());
+        const fp = file ? loadedVolumeFingerprint(file.name) : null;
+        if (prior.fingerprint && fp && (prior.fingerprint.bytes !== fp.bytes || prior.fingerprint.hash !== fp.hash)) {
+          throw 'playable-character head scan base 20.vol does not match the archive recorded for this project';
+        }
+        if (!prior.fingerprint && prior.legacyVolumeBytes && fp && prior.legacyVolumeBytes !== fp.bytes) {
+          throw 'playable-character head scan base 20.vol has a different size from the archive recorded for this project';
+        }
+        deps.volumes[volume] = {
+          ...prior, volume, fingerprint: prior.fingerprint || fp || null,
+          legacyVolumeBytes: prior.legacyVolumeBytes || null,
+          requiredForBuild: true,
+          uses: [...new Set([...(prior.uses || []), 'playable-character-head-scan'])].sort(),
+          legacy: prior.legacy === true || !(prior.fingerprint || fp)
+        };
+      }
+    }
+
+    // Reconcile from the current saved operations rather than carrying forward
+    // stale uses from old dry-runs or removed copies. Fingerprints survive even
+    // when a source/destination archive is currently closed.
+    const nextSources = {};
+    for (const [wadName, ref] of sourceRefs) {
+      const prior = deps.sources[wadName] || {};
+      nextSources[wadName] = {
+        ...prior,
+        wad: wadName,
+        uses: [...ref.uses].sort(),
+        classes: [...ref.classes].sort(),
+        requiredForBuild: [...ref.uses].some(use => use !== 'model-overlay')
+      };
+    }
+    const nextTargets = {};
+    for (const [wadName, uses] of targetRefs) {
+      const prior = deps.targets[wadName] || {};
+      nextTargets[wadName] = {
+        ...prior,
+        wad: wadName,
+        uses: [...uses].sort(),
+        requiredForBuild: [...uses].some(use => !['model-overlay-target','custom-model-library-target'].includes(use)),
+        avlRequired: targetAvl.has(wadName)
+      };
+    }
+    deps.sources = nextSources;
+    deps.targets = nextTargets;
+
+    for (const record of PRJ.levelModels || []) if (String(record && record.standaloneId || '').trim()) {
+      const volume = record.targetVol || (String(record.standaloneId).slice(0, 2) + '.vol');
+      liveVolumes.add(volume);
+      const prior = deps.volumes[volume] || {};
+      const file = (Viewer.files || []).find(f => f.vol && String(f.vol).toLowerCase() === String(volume).toLowerCase());
+      const fp = file ? loadedVolumeFingerprint(file.name) : null;
+      if (prior.fingerprint && fp && (prior.fingerprint.bytes !== fp.bytes || prior.fingerprint.hash !== fp.hash)) throw 'destination volume ' + volume + ' does not match the base data recorded for the standalone level-model build';
+      if (!prior.fingerprint && prior.legacyVolumeBytes && fp && prior.legacyVolumeBytes !== fp.bytes) throw 'destination volume ' + volume + ' has a different size from the volume recorded in this legacy project';
+      deps.volumes[volume] = { ...prior, volume, fingerprint: prior.fingerprint || fp || null, legacyVolumeBytes: prior.legacyVolumeBytes || null, requiredForBuild: true, uses: ['standalone-level-model'], legacy: prior.legacy === true || !(prior.fingerprint || fp) };
+    }
+    deps.volumes = Object.fromEntries(Object.entries(deps.volumes || {}).filter(([volume]) => liveVolumes.has(volume)));
+    return deps;
+  }
+  async function archiveFingerprint(record) {
+    if (!record) return null;
+    const bytes = record.buf || (record.file && typeof record.file.arrayBuffer === 'function' ? await record.file.arrayBuffer() : null);
+    if (!bytes || typeof EC.fnv !== 'function') return null;
+    const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    return { bytes: u8.byteLength, hash: EC.fnv(u8) };
+  }
+  async function captureAvlFingerprints() {
+    const deps = ensureDependencyTables();
+    for (const [kind, table] of [['sources', deps.sources], ['targets', deps.targets]]) for (const record of Object.values(table || {})) {
+      const avlRequired = kind === 'sources' ? record && record.avlRequired !== false : record && record.avlRequired === true;
+      if (!record || !avlRequired || !record.vol || !getAvl) continue;
+      const archive = getAvl(record.vol), actual = await archiveFingerprint(archive);
+      if (!actual) continue;
+      if (record.avlFingerprint && (record.avlFingerprint.bytes !== actual.bytes || record.avlFingerprint.hash !== actual.hash)) {
+        throw 'paired ' + String(record.vol).replace(/\.vol$/i, '.avl') + ' does not match the audio data recorded in this project';
+      }
+      record.avlFingerprint = record.avlFingerprint || actual;
+    }
+  }
+  function projectLoadSummary(filename) {
+    const records = Array.isArray(getProject().levelModels) ? getProject().levelModels : [];
+    const standalone = records.filter(record => record && typeof record.bundle === 'string' && record.bundle && record.buildMode === 'native-static' && /^\d{2}-\d{2}$/.test(String(record.standaloneId || '').trim()));
+    const preview = standalone.length
+      ? standalone.length + ' standalone project preview' + (standalone.length === 1 ? '' : 's') + ' registered in the level list (not built yet); '
+      : 'existing game-level edits apply when their levels are loaded or reloaded; ';
+    return 'project loaded: ' + filename + '; ' + preview + projectDependencyStatusSummary();
+  }
+  function projectDependencyStatusSummary(project = getProject()) {
+    const deps = project && project.dependencies || {}, sources = Object.entries(deps.sources || {}).filter(([, record]) => record && record.requiredForBuild !== false), targets = Object.entries(deps.targets || {}).filter(([, record]) => record && record.requiredForBuild !== false), volumes = Object.entries(deps.volumes || {}).filter(([, record]) => record && record.requiredForBuild !== false);
+    if (!sources.length && !targets.length && !volumes.length) return 'no external archive dependencies recorded';
+    const missingSources = sources.filter(([wad]) => !getWad(wad)).map(([wad]) => wad);
+    const missingTargets = targets.filter(([wad]) => !getWad(wad)).map(([wad]) => wad);
+    const missingVolumes = volumes.filter(([volume]) => !loadedVols().some(name => String(vbase(name)).toLowerCase() === String(vbase(volume)).toLowerCase())).map(([volume]) => volume);
+    const missingAvls = [...sources.filter(([, record]) => record.avlRequired !== false), ...targets.filter(([, record]) => record.avlRequired === true)].filter(([, record]) => !record.vol || !getAvl || !getAvl(record.vol)).map(([, record]) => String(record.vol || 'paired AVL'));
+    const parts = [sources.length + ' source', targets.length + ' destination', volumes.length + ' required-volume'];
+    const missing = [];
+    if (missingSources.length) missing.push('source LCS not loaded: ' + missingSources.join(', '));
+    if (missingTargets.length) missing.push('destination WAD not loaded: ' + missingTargets.join(', '));
+    if (missingVolumes.length) missing.push('destination VOL not loaded: ' + missingVolumes.join(', '));
+    if (missingAvls.length) missing.push('paired AVL not loaded: ' + [...new Set(missingAvls)].map(name => String(name).replace(/\.vol$/i, '.avl')).join(', '));
+    return 'dependencies: ' + parts.join(' / ') + (missing.length ? '; missing ' + missing.join('; ') : '; all required archives currently loaded') + '. Build checks recorded fingerprints before patching';
+  }
+
+  async function verifyProjectDependencies(requiredTargets = []) {
+    const deps = ensureDependencyTables();
+    for (const [wadName, record] of Object.entries(deps.sources || {})) {
+      if (!record || record.requiredForBuild === false) continue;
+      const g = getWad(wadName);
+      if (!g) throw 'missing source dependency ' + wadName + ' (from ' + (record.vol || 'its original volume') + '); use “set source folder” or load that source VOL before building';
+      const file = (Viewer.files || []).find(f => String(f.name).toLowerCase() === wadName.toLowerCase());
+      if (record.vol && file && file.vol && String(record.vol).toLowerCase() !== String(file.vol).toLowerCase()) throw 'source dependency ' + wadName + ' came from ' + file.vol + ', but the project expects ' + record.vol;
+      const fingerprint = currentWadFingerprint(wadName);
+      if (record.lcsFingerprint && fingerprint && (record.lcsFingerprint.A !== fingerprint.A || record.lcsFingerprint.B !== fingerprint.B)) throw 'source dependency ' + wadName + ' has changed since it was copied into this project';
+      const volumeFingerprint = loadedVolumeFingerprint(wadName);
+      if (record.volumeFingerprint && volumeFingerprint && (record.volumeFingerprint.bytes !== volumeFingerprint.bytes || record.volumeFingerprint.hash !== volumeFingerprint.hash)) throw 'source volume ' + (file && file.vol || record.vol || wadName) + ' has changed since it was copied into this project';
+      if (!record.volumeFingerprint && record.legacyVolumeBytes && volumeFingerprint && record.legacyVolumeBytes !== volumeFingerprint.bytes) throw 'source volume ' + (file && file.vol || record.vol || wadName) + ' has a different size from the volume recorded in this legacy project';
+      if (record.avlRequired !== false) {
+        const archive = getAvl && getAvl(record.vol);
+        if (!archive) throw 'missing paired audio archive ' + String(record.vol || wadName).replace(/\.vol$/i, '.avl') + ' required by imported scripts from ' + wadName;
+        if (record.avlFingerprint) {
+          const actual = await archiveFingerprint(archive);
+          if (!actual || actual.bytes !== record.avlFingerprint.bytes || actual.hash !== record.avlFingerprint.hash) throw 'paired audio archive for ' + wadName + ' does not match the project dependency fingerprint';
+        }
+      }
+    }
+    for (const [volume, record] of Object.entries(deps.volumes || {})) {
+      if (!record || record.requiredForBuild === false) continue;
+      const files = (Viewer.files || []).filter(f => f.vol && String(f.vol).toLowerCase() === String(volume).toLowerCase());
+      if (!files.length) throw 'missing required base volume ' + volume + ' (' + ((record.uses || []).join(', ') || 'project dependency') + '); load the clean archive or use “set source folder”';
+      const actual = loadedVolumeFingerprint(files[0].name);
+      if (record.fingerprint && actual && (record.fingerprint.bytes !== actual.bytes || record.fingerprint.hash !== actual.hash)) throw 'destination volume ' + volume + ' has changed since this project was saved';
+      if (!record.fingerprint && record.legacyVolumeBytes && actual && record.legacyVolumeBytes !== actual.bytes) throw 'destination volume ' + volume + ' has a different size from the volume recorded in this legacy project';
+    }
+    const targetNames = new Set([...(requiredTargets || []), ...Object.entries(deps.targets || {}).filter(([, record]) => record && record.requiredForBuild !== false).map(([wadName]) => wadName)]);
+    for (const wadName of targetNames) {
+      if (!getWad(wadName)) throw 'missing destination dependency ' + wadName + ' (load the matching base VOL before building)';
+      const record = deps.targets[wadName];
+      if (!record) continue;
+      const fingerprint = currentWadFingerprint(wadName);
+      if (record.fingerprint && fingerprint && (record.fingerprint.A !== fingerprint.A || record.fingerprint.B !== fingerprint.B)) throw 'destination ' + wadName + ' has changed since this project was saved; reload the matching base volume or start a new project';
+      const volumeFingerprint = loadedVolumeFingerprint(wadName);
+      if (record.volumeFingerprint && volumeFingerprint && (record.volumeFingerprint.bytes !== volumeFingerprint.bytes || record.volumeFingerprint.hash !== volumeFingerprint.hash)) throw 'destination volume ' + (record.vol || wadName) + ' has changed since this project was saved';
+      if (!record.volumeFingerprint && record.legacyVolumeBytes && volumeFingerprint && record.legacyVolumeBytes !== volumeFingerprint.bytes) throw 'destination volume ' + (record.vol || wadName) + ' has a different size from the volume recorded in this legacy project';
+      if (record.avlRequired) {
+        const archive = getAvl && getAvl(record.vol);
+        if (!archive) throw 'missing paired audio archive ' + String(record.vol || wadName).replace(/\.vol$/i, '.avl') + ' required by destination ' + wadName;
+        if (record.avlFingerprint) {
+          const actual = await archiveFingerprint(archive);
+          if (!actual || actual.bytes !== record.avlFingerprint.bytes || actual.hash !== record.avlFingerprint.hash) throw 'paired audio archive for destination ' + wadName + ' does not match the project dependency fingerprint';
+        }
+      }
+    }
+  }
+
   const pending = c => [...new Set(Object.keys(c).filter(w => !getWad(w)).map(w => c[w].vol || w.split('-')[0] + '.vol'))];
 
-  $('ed_save').onclick = () => {
+  async function captureProjectSnapshot() {
+    const PRJ = getProject();
+    const wads = withFp(), scr = buildScriptWadsFp(), tx = texturesFp(), tn = tintsFp();
+    const dependencies = captureProjectFingerprints(wads, scr, tx, tn);
+    await captureAvlFingerprints();
+    const vv = {...PRJ.vols};
+    for (const f of Viewer.files) if (f.vol) vv[f.vol] = f.buf.byteLength;
+    PRJ.vols = vv; PRJ.v = CURRENT_PROJECT_VERSION;
+    return {
+      app: 'ininja-editor', v: CURRENT_PROJECT_VERSION, vols: PRJ.vols, dependencies,
+      models: PRJ.models || {}, customModels: PRJ.customModels || {}, levelModels:PRJ.levelModels || [],
+      prefabs: PRJ.prefabs || [], audioAssets: PRJ.audioAssets || {}, wads, scripts: scr,
+      textures: tx, tints: tn, display: PRJ.display || {},
+      playerCharacter:PRJ.playerCharacter || {enabled:false,profile:'twikki',replaceMain:true,replaceEyeball:true,hideHead:true,customFillAllSkinSlots:true,customFillAllSkinSlotsExplicit:false}
+    };
+  }
+
+  $('ed_save').onclick = async () => {
     try {
       const PRJ = getProject();
       if (!isVol() && !(PRJ.levelModels || []).length) throw 'load a .vol or import a .inilevel first';
-      const wads = withFp();
-      const vv = {...PRJ.vols};
-      for (const f of Viewer.files) if (f.vol) vv[f.vol] = f.buf.byteLength;
-      PRJ.vols = vv;
-      const scr = buildScriptWadsFp();
-      dl([JSON.stringify({app:'ininja-editor', v:1, vols:PRJ.vols, models:PRJ.models || {}, customModels:PRJ.customModels || {}, levelModels:PRJ.levelModels || [], prefabs:PRJ.prefabs || [], audioAssets:PRJ.audioAssets || {}, wads, scripts:scr, textures:texturesFp(), tints:tintsFp(), display:PRJ.display || {}, playerCharacter:PRJ.playerCharacter || {enabled:false,profile:'twikki',replaceMain:true,replaceEyeball:true,hideHead:true,customFillAllSkinSlots:true,customFillAllSkinSlotsExplicit:false}}, null, 1)], 'ininja-project.json', 'application/json');
-      $('ed_sum').textContent = 'project saved: ' + Object.keys(wads).length + ' level(s) with instance edits, ' + Object.keys(scr).length + ' with code edits, ' + (PRJ.prefabs || []).length + ' prefab favourite(s), ' + Object.values(PRJ.customModels || {}).reduce((n,c)=>n+(c.assets||[]).length,0) + ' imported custom model asset(s), ' + (PRJ.levelModels || []).length + ' imported level-model bundle(s) (build mode, target and preview data saved)';
+      const snapshot = await captureProjectSnapshot();
+      dl([JSON.stringify(snapshot, null, 1)], 'ininja-project.json', 'application/json');
+      const wads = snapshot.wads, scr = snapshot.scripts, dependencies = snapshot.dependencies;
+      $('ed_sum').textContent = 'project saved: ' + Object.keys(wads).length + ' level(s) with instance edits, ' + Object.keys(scr).length + ' with code edits, ' + (PRJ.prefabs || []).length + ' prefab favourite(s), ' + Object.values(PRJ.customModels || {}).reduce((n,c)=>n+(c.assets||[]).length,0) + ' imported custom model asset(s), ' + (PRJ.levelModels || []).length + ' imported level-model bundle(s), ' + Object.values(wads).reduce((n, record) => n + Object.keys(record.sounds || {}).length, 0) + ' direct sound replacement(s), ' + Object.values(dependencies.sources || {}).filter(d => d.requiredForBuild !== false).length + ' source dependency fingerprint(s) recorded';
     } catch (x) {
       $('ed_sum').textContent = 'save failed: ' + x;
+    }
+  };
+
+  function patchDependencySummary(snapshot) {
+    const deps = snapshot.dependencies || {}, wads = [], volumes = new Set(), avls = new Map();
+    const inferVolume = name => {
+      const prefix = (String(name || '').match(/^(\d+)-/) || [])[1];
+      return prefix ? prefix.padStart(2, '0') + '.vol' : null;
+    };
+    const addRecords = (role, table) => {
+      for (const [name, record] of Object.entries(table || {})) {
+        if (!record || record.requiredForBuild === false) continue;
+        const volume = record.vol || inferVolume(name);
+        if (volume) volumes.add(volume);
+        const fingerprint = role === 'source' ? (record.lcsFingerprint || null) : (record.fingerprint || null);
+        wads.push({name, role, volume, fingerprint, uses: record.uses || [], classes: record.classes || [], avlRequired: record.avlRequired == null ? null : !!record.avlRequired});
+        const needsAvl = role === 'source' ? record.avlRequired !== false : record.avlRequired === true;
+        if (needsAvl && volume) {
+          const avlName = String(volume).replace(/\.vol$/i, '.avl');
+          if (!avls.has(avlName.toLowerCase())) avls.set(avlName.toLowerCase(), {name: avlName, volume, requiredByWads: []});
+          avls.get(avlName.toLowerCase()).requiredByWads.push(name);
+        }
+      }
+    };
+    addRecords('source', deps.sources);
+    addRecords('target', deps.targets);
+    for (const [volume, record] of Object.entries(deps.volumes || {})) if (record && record.requiredForBuild !== false) volumes.add(volume);
+    const archives = [];
+    const requiredByVolume = new Map();
+    for (const record of wads) if (record.volume) {
+      const key = record.volume.toLowerCase();
+      if (!requiredByVolume.has(key)) requiredByVolume.set(key, {name: record.volume, requiredByWads: []});
+      requiredByVolume.get(key).requiredByWads.push(record.name);
+    }
+    for (const volume of [...volumes].sort()) {
+      const key = String(volume).toLowerCase();
+      if (!requiredByVolume.has(key)) requiredByVolume.set(key, {name: volume, requiredByWads: []});
+    }
+    return {
+      wads,
+      volumes: [...volumes].sort(),
+      volumeArchives: [...requiredByVolume.values()],
+      avlArchives: [...avls.values()]
+    };
+  }
+
+  function loadedBaseVolume(volume) {
+    const file = (Viewer.files || []).find(item => item && !item.projectBuildOutput && item.vol && String(item.vol).toLowerCase() === String(volume).toLowerCase() && item.buf);
+    if (!file) throw 'required clean base archive ' + volume + ' is not loaded';
+    const bytes = file.buf instanceof Uint8Array ? file.buf : new Uint8Array(file.buf);
+    if (bytes.byteLength < 16 || new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0, true) !== 0x544c4f56) {
+      throw 'could not identify the original VOL bytes for ' + volume + '; reload that clean source archive before exporting';
+    }
+    return bytes;
+  }
+
+  const exportPatchButton = $('ed_export_patch');
+  if (exportPatchButton) exportPatchButton.onclick = async () => {
+    try {
+      const PRJ = getProject();
+      if (!isVol() && !(PRJ.levelModels || []).length) throw 'load a .vol or import a .inilevel first';
+      // First reconcile operations so the existing dependency loader knows
+      // every source and destination archive the project will need.
+      await captureProjectSnapshot();
+      await ensureProjectDependencies(getProject());
+      // Discovery must happen after the required 20.vol head-scan archive has
+      // been loaded. Persist every discovered helper WAD so the patch manifest
+      // verifies and includes all character targets on the recipient machine.
+      const pcConfig = PRJ.playerCharacter || {};
+      if (pcConfig.enabled && playableCharacter && typeof playableCharacter.discoverTargets === 'function') {
+        const discovery = playableCharacter.discoverTargets(pcConfig);
+        PRJ.playerCharacter = { ...pcConfig, discoveredWads: [...new Set((discovery.wads || []).filter(w => typeof w === 'string' && w.trim()))] };
+        if (discovery.missingVolumes && discovery.missingVolumes.length) throw 'playable-character patch is missing required scan archive(s): ' + discovery.missingVolumes.join(', ') + '; load the clean archive or use “set source folder” before exporting';
+      }
+      const snapshot = await captureProjectSnapshot();
+      await verifyProjectDependencies();
+      const requirements = patchDependencySummary(snapshot), baseArchives = [];
+      for (const item of requirements.volumeArchives) {
+        const bytes = loadedBaseVolume(item.name);
+        baseArchives.push({
+          name: item.name, type: 'volume', sizeBytes: bytes.byteLength,
+          sha256: await sha256Hex(bytes), requiredByWads: item.requiredByWads
+        });
+      }
+      for (const item of requirements.avlArchives) {
+        const archive = await avlLoad(item.volume);
+        const raw = archive && archive.buf;
+        if (!raw) throw 'required paired audio archive ' + item.name + ' could not be read';
+        const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+        baseArchives.push({
+          name: item.name, type: 'audio-volume', pairedWith: item.volume,
+          sizeBytes: bytes.byteLength, sha256: await sha256Hex(bytes), requiredByWads: item.requiredByWads
+        });
+      }
+      const bundle = await createPatchPackage({
+        project: snapshot, baseArchives,
+        requirements: {wads: requirements.wads, volumes: requirements.volumes},
+        appVersion: '1.1.9', name: String(PRJ.name || 'I-Ninja mod')
+      });
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      dl([bundle.bytes], 'ininja-mod-' + stamp + PATCH_FILE_EXTENSION, 'application/zip');
+      const volumeCount = baseArchives.filter(item => item.type === 'volume').length;
+      const avlCount = baseArchives.filter(item => item.type === 'audio-volume').length;
+      $('ed_sum').textContent = 'mod patch exported: ' + bundle.bytes.byteLength.toLocaleString() + ' bytes; ' + requirements.wads.length + ' WAD dependency record(s), ' + volumeCount + ' clean base VOL(s), ' + avlCount + ' paired AVL(s). The package contains the editable project recipe and embedded mod assets, not patched retail archives.';
+    } catch (x) {
+      $('ed_sum').textContent = 'patch export failed: ' + x;
     }
   };
 
@@ -252,6 +1161,13 @@ export function installProjectManager({
     try {
       if (!isVol()) throw 'load the original .vol first';
       const wads = withFp(), sc = buildScriptWadsFp(), tx = texturesFp(), tn = tintsFp();
+      captureProjectFingerprints(wads, sc, tx, tn);
+      await ensureProjectDependencies(getProject());
+      // Loading dependencies may have brought additional target/source WADs and
+      // their paired archives into memory. Capture their identities before any
+      // binary patching begins, so an unverified legacy row becomes verifiable.
+      captureProjectFingerprints(wads, sc, tx, tn);
+      await captureAvlFingerprints();
       const customModelRecords = getProject().customModels || {};
       const customAssets = Object.values(customModelRecords).reduce((n,c)=>n+(c.assets||[]).length,0), customInstances = Object.values(customModelRecords).reduce((n,c)=>n+(c.instances||[]).length,0);
       const customModelWads = Object.keys(customModelRecords).filter(w => (customModelRecords[w].instances || []).length);
@@ -288,13 +1204,14 @@ export function installProjectManager({
           const donorLcs = cleanDonorName.replace(/\.LCM$/i, '.LCS');
           if (!getWad(donorLcs)) throw 'load the paired clean-donor LCS ' + donorLcs + ' from ' + volume;
         }
-        const existingNames = (Viewer.files || []).filter(f => f && f.vol && String(f.vol).toLowerCase() === String(volume).toLowerCase()).map(f => String(f.name).toLowerCase());
+        const existingNames = (Viewer.files || []).filter(f => f && !f.projectBuildOutput && !f.projectPreviewTarget).map(f => String(f.name).toLowerCase());
         for (const ext of ['.LCS', '.LCM']) if (existingNames.includes((id + ext).toLowerCase())) throw 'cannot create ' + id + ': ' + id + ext + ' already exists in ' + volume;
       }
       const standaloneRecords = standaloneCandidates;
       const regularNativeLevelModelRecords = nativeLevelModelRecords.filter(r => !String(r.standaloneId || '').trim());
       const levelModelWads = [...new Set(objectLevelModelRecords.map(pairedLcs))];
       const nativeLevelModelWads = [...new Set(regularNativeLevelModelRecords.map(r => String(r.targetLcm)))];
+      const requiredTargetFingerprints = [...new Set([...Object.keys(wads), ...Object.keys(sc), ...Object.keys(tx), ...Object.keys(tn), ...customModelWads, ...levelModelWads, ...nativeLevelModelWads])];
       const missingLevelLcs = levelModelWads.filter(w => !getWad(w));
       if (missingLevelLcs.length) throw 'load the paired LCS file(s) for the selected object-mode level chunk(s): ' + missingLevelLcs.join(', ');
       const nativeStartLcsWads = [...new Set(regularNativeLevelModelRecords.filter(r => r.placementMode !== 'world').map(pairedLcs))];
@@ -313,14 +1230,26 @@ export function installProjectManager({
         if (!playableCharacter || typeof playableCharacter.discoverTargets !== 'function' || typeof playableCharacter.patchWad !== 'function') throw 'playable-character build support is not installed in this editor build';
         if (pcConfig.profile === 'twikki' && (pcConfig.replaceMain || pcConfig.replaceEyeball) && !getWad('30-00.LCS')) throw 'load 30.vol (or extract 30.vol from 30.zip) containing 30-00.LCS for the Twikki retarget profile';
         if (pcConfig.replaceMain && !getWad('9-95.LCS')) throw 'load 09.vol containing 9-95.LCS before building the main playable-character replacement';
-        const nativeNpcProfile = !['twikki','custom','malakai'].includes(pcConfig.profile);
-        if (pcConfig.replaceEyeball || nativeNpcProfile) {
+        if (pcConfig.replaceEyeball) {
           const missingEyeball = ['10-99.LCS','70-99.LCS'].filter(w => !getWad(w));
-          if (missingEyeball.length) throw 'load the volumes containing both eyeball character variants (' + missingEyeball.join(', ') + ')' + (nativeNpcProfile ? '; both variants are included automatically with base-game character presets.' : ', or turn off the eyeball-variant option');
+          if (missingEyeball.length) throw 'load the volumes containing both eyeball character variants (' + missingEyeball.join(', ') + '), or turn off the eyeball-variant option';
         }
         pcDiscovery = playableCharacter.discoverTargets(pcConfig);
+        pcConfig.discoveredWads = [...new Set((pcDiscovery.wads || []).filter(w => typeof w === 'string' && w.trim()))];
+        getProject().playerCharacter = { ...(getProject().playerCharacter || {}), discoveredWads: pcConfig.discoveredWads };
+      } else if (getProject().playerCharacter) {
+        getProject().playerCharacter.discoveredWads = [];
       }
-      const names = [...new Set([...Object.keys(wads), ...Object.keys(sc), ...Object.keys(tx), ...Object.keys(tn), ...customModelWads, ...levelModelWads, ...nativeLevelModelWads, ...(pcConfig.enabled ? pcDiscovery.wads : [])])].filter(w => getWad(w));
+      // Capture the actual dynamic character scan targets (including optional
+      // head-visibility patch WADs) before fingerprint validation and patching.
+      captureProjectFingerprints(wads, sc, tx, tn);
+      const allRequiredTargets = [...new Set([...requiredTargetFingerprints, ...(pcConfig.enabled ? pcConfig.discoveredWads || [] : []), ...levelModelRecords.flatMap(record => {
+        const donor = String(record && record.cleanDonorLcm || '').trim();
+        return donor ? [donor, donor.replace(/\.LCM$/i, '.LCS')] : [];
+      })])];
+      await verifyProjectDependencies(allRequiredTargets);
+      const standaloneTargetWads = new Set(standaloneRecords.map(record => String(record.standaloneId || '').trim().toLowerCase() + '.lcs'));
+      const names = [...new Set([...Object.keys(wads), ...Object.keys(sc), ...Object.keys(tx), ...Object.keys(tn), ...customModelWads, ...levelModelWads, ...nativeLevelModelWads, ...(pcConfig.enabled ? pcDiscovery.wads : [])])].filter(w => getWad(w) && !standaloneTargetWads.has(String(w).toLowerCase()));
       const pend = [...new Set([...pending(wads), ...Object.keys(sc).filter(w => !getWad(w)).map(w => sc[w].vol || w.split('-')[0] + '.vol'), ...customModelWads.filter(w => !getWad(w)).map(w => w.split('-')[0] + '.vol'), ...levelModelWads.filter(w => !getWad(w)).map(w => volOf(w) || w.split('-')[0] + '.vol'), ...nativeLevelModelWads.filter(w => !getWad(w)).map(w => volOf(w) || w.split('-')[0] + '.vol')])];
       if (!names.length && !standaloneRecords.length) {
         const importedLevelBundles = (getProject().levelModels || []).filter(r => r && typeof r.bundle === 'string').length;
@@ -383,15 +1312,27 @@ export function installProjectManager({
           const baseResourceFixups = B;
           const bl = new Map(sc[w] ? Object.entries(sc[w].blocks).map(([k,v]) => [+k,v]) : []);
           if (tn[w]) tplan = planTints(A, B, tn[w].inst, bl); // adds the tint prologue to the code block texts
-          if (bl.size) {
-            const x = IA.relink(A, B, bl);
-            const v = IA.verify(IA.wadCtx(A, B), x.A, x.B, x.info.relocs, new Set(bl.keys()));
-            if (v.bad.length) throw w + ': code edit verification failed: ' + v.bad.slice(0,3).join('; ');
-            A = x.A; B = x.B;
-          }
-          if (tplan) { const t = applyTintData(A, B, tplan); A = t.A; B = t.B; tintRep.push(w + ': ' + t.report); }
           const sp = sndPlan(w);
-          let r0 = wads[w] ? EC.patchLcs(A, B, wads[w], w, srcWad, {snd:sp, audioAssets:getProject().audioAssets || {}, musicAssets:wads[w] && wads[w].music || {}}) : {A,B};
+          const scriptSoundRecords = Object.entries(sc[w] && sc[w].sounds || {}).map(([sourceOff, edit]) => ({ sourceOff: Number(sourceOff), customId: String(edit && edit.customId || ''), kind: edit && edit.kind || '' })).filter(edit => edit.customId);
+          const cloneMods = Object.entries(wads[w] && wads[w].mods || {}).filter(([, edit]) => edit && edit.classClone);
+          const cloneSoundAllocations = cloneMods.flatMap(([, edit]) => Object.values(edit.classClone.soundOverrides || {}).filter(sound => sound && sound.customId).map(sound => ({ sourceOff: 0, customId: String(sound.customId), kind: sound.kind || '' })));
+          const allocationSoundRecords = [...scriptSoundRecords, ...cloneSoundAllocations];
+          const needsLcsPatch = !!wads[w] || allocationSoundRecords.length > 0;
+          const patchOps = needsLcsPatch ? { ...(wads[w] || {}), scriptSounds: allocationSoundRecords } : null;
+          // Allocate imported sound banks/handles in the LCS graph first, then
+          // resolve the cloned class code blocks, merge their parameter edits
+          // and custom sound links with ordinary script edits, and relink once.
+          let r0 = needsLcsPatch ? EC.patchLcs(A, B, patchOps, w, srcWad, {snd:sp, audioAssets:getProject().audioAssets || {}, musicAssets:wads[w] && wads[w].music || {}, soundAssets:wads[w] && wads[w].sounds || {}}) : {A,B};
+          const cloneSoundRecords = applyClassCloneParameterEdits(r0.A, r0.B, cloneMods, r0.classCloneMaps || {}, w, bl);
+          const linkedSoundRecords = [...scriptSoundRecords, ...cloneSoundRecords];
+          if (linkedSoundRecords.length) linkScriptSoundImports(r0.A, r0.B, linkedSoundRecords, r0.scriptSoundHandles, w, bl);
+          if (bl.size) {
+            const x = IA.relink(r0.A, r0.B, bl);
+            const v = IA.verify(IA.wadCtx(r0.A, r0.B), x.A, x.B, x.info.relocs, new Set(bl.keys()));
+            if (v.bad.length) throw w + ': code edit verification failed: ' + v.bad.slice(0,3).join('; ');
+            r0 = { A: x.A, B: x.B };
+          }
+          if (tplan) { const t = applyTintData(r0.A, r0.B, tplan); r0 = { A: t.A, B: t.B }; tintRep.push(w + ': ' + t.report); }
           const customRec = customModelRecords[w];
           const beforeCustomA=r0.A,beforeCustomB=r0.B;
           let buildCustomRec = customRec ? {assets:[...(customRec.assets||[])],instances:[...(customRec.instances||[])]} : {assets:[],instances:[]};
@@ -565,38 +1506,26 @@ export function installProjectManager({
           const lcmHeader = new Uint8Array(donor.lcmFile.buf, donor.lcmFile.off, lcmHeaderSize).slice();
           additions[newLcmName] = EC.packWad(lcmHeader, built.A, built.B);
           let removedDonorInstances = 0, retainedStartPointCount = 0, copiedHubSkyNames = [], copiedHubSkyOverrides = [], hubSkyLcsName = '', hubSkySkipReason = '';
-          if (selectedTemplate) {
-            additions[newLcsName] = new Uint8Array(donor.lcsFile.buf, donor.lcsFile.off, donor.lcsFile.size).slice();
-          } else {
-            // A clean standalone must not inherit the donor's placed objects,
-            // triggers, enemies, ambience emitters, pickups, or scripted props.
-            // Keep the native NinjaStartPoint as the minimal player-spawn anchor;
-            // keep the source class table/scripts/resources intact as conservative
-            // loader scaffolding until a safe minimal-class format is understood.
-            const donorEntities = parseLcsInstances(donor.lcs.A, donor.lcs.B);
-            // A spawn point is useful but not required to create a clean chunk:
-            // users may copy/place one manually after the archive build. Keep
-            // any donor NinjaStartPoint instances that already exist, but allow
-            // zero (and do not require exactly one).
-            const startEntities = donorEntities.filter(entity => entity && entity.n === 'NinjaStartPoint');
-            retainedStartPointCount = startEntities.length;
-            const removeInstances = donorEntities
-              .filter(entity => !entity || entity.n !== 'NinjaStartPoint')
-              .map(entity => entity && entity.i)
-              .filter(Number.isInteger);
-            removedDonorInstances = removeInstances.length;
-            const cleanOps = {del: removeInstances};
-            const hubSkySourceWads = new Map();
-            if (record.copyHubSkyEnvironment) {
-              // Step 178: the clean base/donor is also the sky donor. This
-              // deliberately prevents cross-level sky/model/texture imports,
-              // which were unreliable even when descriptor pointers relocated.
-              const skyEntity = donorEntities.find(entity => entity && /^CustomSkydome$/i.test(entity.n || '')) || donorEntities.find(entity => entity && /^SkydomeBlank$/i.test(entity.n || ''));
-              if (!skyEntity) {
-                // A donor with no sky is still a valid clean base. The checkbox
-                // means include the paired sky if present, not fail the build.
-                hubSkySkipReason = 'paired ' + donor.lcsName + ' contains no CustomSkydome or SkydomeBlank; no sky was included';
-              } else {
+          const donorEntities = parseLcsInstances(donor.lcs.A, donor.lcs.B);
+          const startEntities = donorEntities.filter(entity => entity && entity.n === 'NinjaStartPoint');
+          retainedStartPointCount = startEntities.length;
+          const removeInstances = selectedTemplate ? [] : donorEntities
+            .filter(entity => !entity || entity.n !== 'NinjaStartPoint')
+            .map(entity => entity && entity.i)
+            .filter(Number.isInteger);
+          removedDonorInstances = removeInstances.length;
+          const cleanOps = selectedTemplate ? {} : {del: removeInstances};
+          const hubSkySourceWads = new Map();
+          if (!selectedTemplate && record.copyHubSkyEnvironment) {
+            // Step 178: the clean base/donor is also the sky donor. This
+            // deliberately prevents cross-level sky/model/texture imports,
+            // which were unreliable even when descriptor pointers relocated.
+            const skyEntity = donorEntities.find(entity => entity && /^CustomSkydome$/i.test(entity.n || '')) || donorEntities.find(entity => entity && /^SkydomeBlank$/i.test(entity.n || ''));
+            if (!skyEntity) {
+              // A donor with no sky is still a valid clean base. The checkbox
+              // means include the paired sky if present, not fail the build.
+              hubSkySkipReason = 'paired ' + donor.lcsName + ' contains no CustomSkydome or SkydomeBlank; no sky was included';
+            } else {
               hubSkyLcsName = donor.lcsName;
               hubSkySourceWads.set(donor.lcsName.toLowerCase(), donor.lcs);
               const environmentEntries = [{entity: skyEntity, source: {name: donor.lcsName, wad: donor.lcs}}];
@@ -607,8 +1536,7 @@ export function installProjectManager({
               for (const className of classNames) {
                 const sourceEntry = environmentEntries.find(row => row.entity.n === className);
                 const sourceName = sourceEntry.source.name;
-                const sourceReports = EC.classReports(sourceEntry.source.wad.A, sourceEntry.source.wad.B);
-                const sourceReport = sourceReports[className];
+                const sourceReport = EC.classReports(sourceEntry.source.wad.A, sourceEntry.source.wad.B)[className];
                 if (!sourceReport || String(sourceReport.fingerprint || '').startsWith('analysis-error:')) throw id + ': could not verify the ' + className + ' class in ' + sourceName + '; sky environment copy was stopped rather than risking a mismatched script.';
                 const donorReport = donorReports[className];
                 if (!donorReport) {
@@ -637,29 +1565,106 @@ export function installProjectManager({
                 return {id: 'sky-env-' + index, from: {w: source.name, i: entity.i}, p: entity.p, dy: 0, ...(shadowFlag ? {regs: shadowFlag} : {})};
               });
               copiedHubSkyNames = environmentEntities.map(entity => entity.n);
-              }
             }
-            const stripped = EC.patchLcs(
+          }
+
+          // The preview LCS is backed by a clean donor only as an editable
+          // scaffold. All user operations are stored under the future chunk
+          // name and are merged into the new standalone LCS here; they are
+          // never queued as a replacement for a retail WAD entry.
+          const projectOps = wads[newLcsName] || {};
+          const projectAdds = Array.isArray(projectOps.adds) ? projectOps.adds : [];
+          const projectDeletes = Array.isArray(projectOps.del) ? projectOps.del : [];
+          const projectClasses = Array.isArray(projectOps.classes) ? projectOps.classes : [];
+          const combinedAdds = [...(cleanOps.adds || []), ...projectAdds];
+          const combinedDeletes = [...new Set([...(cleanOps.del || []), ...projectDeletes])];
+          const combinedClasses = [...(cleanOps.classes || []), ...projectClasses];
+          const standaloneOps = {
+            ...projectOps,
+            mods: projectOps.mods || {},
+            del: combinedDeletes,
+            adds: combinedAdds,
+            classes: combinedClasses
+          };
+          const standaloneScript = sc[newLcsName];
+          const standaloneScriptSoundRecords = Object.entries(standaloneScript && standaloneScript.sounds || {})
+            .map(([sourceOff, edit]) => ({sourceOff:Number(sourceOff),customId:String(edit && edit.customId || ''),kind:edit && edit.kind || ''}))
+            .filter(edit => edit.customId);
+          const standaloneCloneMods = Object.entries(standaloneOps.mods || {}).filter(([, edit]) => edit && edit.classClone);
+          const standaloneCloneSoundAllocations = standaloneCloneMods.flatMap(([, edit]) => Object.values(edit.classClone.soundOverrides || {})
+            .filter(sound => sound && sound.customId).map(sound => ({sourceOff:0,customId:String(sound.customId),kind:sound.kind || ''})));
+          const standaloneSoundRecords = [...standaloneScriptSoundRecords, ...standaloneCloneSoundAllocations];
+          standaloneOps.scriptSounds = standaloneSoundRecords;
+          const hasUserOps = Object.keys(standaloneOps.mods).length || projectAdds.length || projectDeletes.length
+            || projectClasses.length || Object.keys(projectOps.music || {}).length || Object.keys(projectOps.sounds || {}).length
+            || standaloneSoundRecords.length || (standaloneScript && Object.keys(standaloneScript.blocks || {}).length)
+            || (tx[newLcsName] && tx[newLcsName].ops && tx[newLcsName].ops.length)
+            || (tn[newLcsName] && tn[newLcsName].inst && Object.keys(tn[newLcsName].inst).length)
+            || (customModelRecords[newLcsName] && ((customModelRecords[newLcsName].assets || []).length || (customModelRecords[newLcsName].instances || []).length));
+
+          if (selectedTemplate && !hasUserOps) {
+            // Preserve the original template LCS byte-for-byte when the user
+            // has not edited the virtual target.
+            additions[newLcsName] = new Uint8Array(donor.lcsFile.buf, donor.lcsFile.off, donor.lcsFile.size).slice();
+          } else {
+            const resolver = name => {
+              const key = String(name).toLowerCase();
+              if (hubSkySourceWads.has(key)) return hubSkySourceWads.get(key);
+              if (key === String(newLcsName).toLowerCase() || key === String(donor.lcsName).toLowerCase()) return donor.lcs;
+              return srcWad(name);
+            };
+            const standaloneSoundPlan = sndPlan(newLcsName);
+            const scriptBlocks = new Map(standaloneScript ? Object.entries(standaloneScript.blocks || {}).map(([key,value]) => [+key,value]) : []);
+            const tintPlan = tn[newLcsName] ? planTints(donor.lcs.A, donor.lcs.B, tn[newLcsName].inst, scriptBlocks) : null;
+            let patched = EC.patchLcs(
               donor.lcs.A,
               donor.lcs.B,
-              cleanOps,
-              donor.lcsName,
-              name => hubSkySourceWads.get(String(name).toLowerCase()) || null,
-              {}
+              standaloneOps,
+              newLcsName,
+              resolver,
+              {snd:standaloneSoundPlan,audioAssets:getProject().audioAssets||{},musicAssets:projectOps.music||{},soundAssets:projectOps.sounds||{}}
             );
-            const readbackEntities = parseLcsInstances(stripped.A, stripped.B);
-            const expectedCounts = new Map();
-            for (const entity of startEntities) expectedCounts.set(entity.n, (expectedCounts.get(entity.n) || 0) + 1);
-            for (const name of copiedHubSkyNames) expectedCounts.set(name, (expectedCounts.get(name) || 0) + 1);
-            const actualCounts = new Map();
-            for (const entity of readbackEntities) if (entity && entity.n) actualCounts.set(entity.n, (actualCounts.get(entity.n) || 0) + 1);
-            if (readbackEntities.length !== startEntities.length + copiedHubSkyNames.length || [...expectedCounts].some(([name, count]) => actualCounts.get(name) !== count)) {
-              throw id + ': clean standalone LCS verification failed after donor stripping' + (copiedHubSkyNames.length ? ' and hub sky import from ' + hubSkyLcsName : '') + '; only NinjaStartPoint and explicitly copied sky environment instances should remain';
+            const cloneSoundRecords = applyClassCloneParameterEdits(patched.A, patched.B, standaloneCloneMods, patched.classCloneMaps || {}, newLcsName, scriptBlocks);
+            const linkedSoundRecords = [...standaloneScriptSoundRecords, ...cloneSoundRecords];
+            if (linkedSoundRecords.length) linkScriptSoundImports(patched.A, patched.B, linkedSoundRecords, patched.scriptSoundHandles, newLcsName, scriptBlocks);
+            if (scriptBlocks.size) {
+              const relinked = IA.relink(patched.A, patched.B, scriptBlocks);
+              const verification = IA.verify(IA.wadCtx(patched.A, patched.B), relinked.A, relinked.B, relinked.info.relocs, new Set(scriptBlocks.keys()));
+              if (verification.bad.length) throw id + ': standalone script edit verification failed: ' + verification.bad.slice(0,3).join('; ');
+              patched = {A:relinked.A,B:relinked.B};
             }
+            if (tintPlan) {
+              const tintResult = applyTintData(patched.A, patched.B, tintPlan);
+              patched = {A:tintResult.A,B:tintResult.B};
+              tintRep.push(newLcsName + ': ' + tintResult.report);
+            }
+            if (tx[newLcsName] && tx[newLcsName].ops && tx[newLcsName].ops.length) {
+              const textureResult = applyTextureOps(patched.A, patched.B, tx[newLcsName].ops);
+              patched = {A:textureResult.A,B:textureResult.B};
+              texRep.push(newLcsName + ': ' + textureResult.report.join('; '));
+            }
+            const customRec = customModelRecords[newLcsName];
+            if (customRec && ((customRec.assets || []).length || (customRec.instances || []).length)) {
+              const customResult = EC.patchCustomModels(patched.A, patched.B, newLcsName, customRec, null, []);
+              patched = {A:customResult.A,B:customResult.B};
+              customModelReports.push(newLcsName + ': ' + customResult.added.models + ' custom model(s), ' + customResult.added.instances + ' STRAT instance(s)' + (customResult.added.collisions ? ', ' + customResult.added.collisions + ' private CollMesh collision(s)' : ''));
+            }
+            const expectedEntityCount = donorEntities.filter(entity => entity && !combinedDeletes.includes(entity.i)).length + combinedAdds.length;
+            const readbackEntities = parseLcsInstances(patched.A, patched.B);
+            if (readbackEntities.length !== expectedEntityCount) {
+              throw id + ': standalone LCS verification failed; expected ' + expectedEntityCount + ' entities after donor cleanup and project edits, read back ' + readbackEntities.length;
+            }
+            if (standaloneSoundPlan && standaloneSoundPlan.adds && standaloneSoundPlan.adds.length) plans[newLcsName] = standaloneSoundPlan;
             const lcsHeaderSize = new DataView(donor.lcsFile.buf, donor.lcsFile.off, donor.lcsFile.size).getUint32(4, true) + 16;
             if (!Number.isInteger(lcsHeaderSize) || lcsHeaderSize < 16 || lcsHeaderSize > donor.lcsFile.size) throw id + ': donor LCS header is invalid';
             const lcsHeader = new Uint8Array(donor.lcsFile.buf, donor.lcsFile.off, lcsHeaderSize).slice();
-            additions[newLcsName] = EC.packWad(lcsHeader, stripped.A, stripped.B);
+            if (standaloneSoundPlan && standaloneSoundPlan.adds && standaloneSoundPlan.adds.length) {
+              const headerView = new DataView(lcsHeader.buffer, lcsHeader.byteOffset, lcsHeader.byteLength);
+              headerView.setUint32(0x78, standaloneSoundPlan.h78, true);
+              headerView.setUint32(0x7c, standaloneSoundPlan.h7c, true);
+            }
+            const healedStandalone = EC.healResDir(patched.A, patched.B, donor.lcs.B);
+            additions[newLcsName] = EC.packWad(lcsHeader, healedStandalone.A, healedStandalone.B);
           }
           avlAdditions[newPcaName] = new Uint8Array(avl.buf, pcaEntry.off, pcaEntry.size).slice();
           if (selectedTemplate) {
@@ -696,9 +1701,20 @@ export function installProjectManager({
           ap = Object.keys(avlAdditions).length ? EC.rebuildVolWithAdditions(A.buf, rep2, avlAdditions) : EC.rebuildVol(A.buf, rep2);
           avlOut = A.name.replace(/\.avl$/i, '') + '.patched.avl';
         }
-        const vf = Viewer.files.find(x => x.vol === V);
+        const vf = Viewer.files.find(x => x.vol === V && !x.projectBuildOutput);
+        if(!vf)throw 'could not find the original loaded '+V+' archive for a clean project build';
         const volumeParts = Object.keys(additions).length ? EC.rebuildVolWithAdditions(vf.buf, rep, additions) : EC.rebuildVol(vf.buf, rep);
-        outs.push({V, parts:volumeParts, out:V.replace(/\.vol$/i, '') + '.patched.vol', ap, avlOut, A:ap && getAvl(V).name, n:byVol[V] || []});
+        const builtWads=Object.fromEntries(Object.entries(additions).filter(([name])=>/\.(?:LCS|LCM)$/i.test(name)));
+        outs.push({V, parts:volumeParts, out:V.replace(/\.vol$/i, '') + '.patched.vol', ap, avlOut, A:ap && getAvl(V).name, n:byVol[V] || [], builtWads});
+      }
+      // Publish derived chunk WADs into the editor's live level list only after
+      // every volume has built successfully. The original source VOL/WAD bytes
+      // remain untouched and are always used as the base for subsequent builds.
+      const registeredChunks=[];
+      for(const o of outs)if(Object.keys(o.builtWads||{}).length&&typeof Viewer.registerBuiltWads==='function'){
+        const result=Viewer.registerBuiltWads(o.V,o.builtWads);
+        registeredChunks.push(...(result.added||[]));
+        if(result.conflicts?.length)throw 'built chunk name conflicts with an original loaded WAD in '+o.V+': '+result.conflicts.join(', ');
       }
       // Space downloads so browsers do not drop multiple file downloads.
       let k = 0;
@@ -718,6 +1734,7 @@ export function installProjectManager({
         (pcConfig.enabled && pcDiscovery.missingVolumes?.length ? ' Coverage note: ' + pcDiscovery.missingVolumes.join(', ') + ' was not loaded, so its LCS files were not scanned for head copies.' : '') +
         (playableCharacterWarnings.length ? ' Playable-character warnings: ' + playableCharacterWarnings.slice(0,12).join(' | ') + (playableCharacterWarnings.length>12?' | …':'') + '.' : '') +
         (standaloneReports.length ? ' Separate streamed chunk prototype: ' + standaloneReports.join(' | ') + ' The original template pair remains unchanged. A StreamNextArea/transition reference to the new ID is still a separate step; this build does not create a portal, world-map entry or prove in-game streaming.' : '') +
+        (registeredChunks.length ? ' Added built streamed chunk WAD(s) to the editor level list immediately: ' + registeredChunks.join(', ') + '. The original loaded game files remain the clean build base.' : '') +
         (customAssets && !customInstances ? ' The project also contains ' + customAssets + ' imported custom model asset(s); place an instance in the Models panel to include one in the game build.' : '') +
         (pend.length ? ' Still to build: ' + pend.join(', ') + ' (load it, open the same project, build).' : '');
     } catch (x) {

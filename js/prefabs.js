@@ -255,6 +255,98 @@ export function installPrefabManager({
   }
   const sourceClass = a => { const e = srcEnt(a); return e && e.n; };
 
+  // Project dependencies are explicit data, not a value re-derived from a
+  // source object at save time. In particular, the source level may be closed
+  // when the destination project is saved. Cache full-volume hashes because
+  // several objects/classes commonly come from the same archive.
+  const volumeFingerprintCache = new Map();
+  function fingerprintVolume(file) {
+    if (!file || !file.buf || !EC || typeof EC.fnv !== 'function') return null;
+    const cached = volumeFingerprintCache.get(file.vol || file.name);
+    if (cached && cached.buf === file.buf) return cached.value;
+    const value = { bytes: file.buf.byteLength, hash: EC.fnv(new Uint8Array(file.buf)) };
+    volumeFingerprintCache.set(file.vol || file.name, { buf: file.buf, value });
+    return value;
+  }
+  function dependencyTables() {
+    const project = getProject();
+    project.dependencies = project.dependencies && typeof project.dependencies === 'object' ? project.dependencies : {};
+    project.dependencies.sources = project.dependencies.sources && typeof project.dependencies.sources === 'object' ? project.dependencies.sources : {};
+    project.dependencies.targets = project.dependencies.targets && typeof project.dependencies.targets === 'object' ? project.dependencies.targets : {};
+    return project.dependencies;
+  }
+  function rememberSourceDependency(w, classNames = []) {
+    const dependencies = dependencyTables(), key = String(w || ''), file = Viewer.files.find(f => String(f.name).toLowerCase() === key.toLowerCase());
+    const source = spLoad(key), volume = file && file.vol || (key.match(/^(\d+)-/) ? key.match(/^(\d+)-/)[1] + '.vol' : null);
+    const prior = dependencies.sources[key] || {};
+    const lcsFingerprint = source && typeof EC?.fnv === 'function' ? { A: EC.fnv(source.A), B: EC.fnv(source.B) } : null;
+    const volumeFingerprint = fingerprintVolume(file);
+    if (prior.lcsFingerprint && lcsFingerprint && (prior.lcsFingerprint.A !== lcsFingerprint.A || prior.lcsFingerprint.B !== lcsFingerprint.B)) {
+      throw 'source level ' + key + ' differs from the source data already recorded in this project';
+    }
+    if (prior.volumeFingerprint && volumeFingerprint && (prior.volumeFingerprint.bytes !== volumeFingerprint.bytes || prior.volumeFingerprint.hash !== volumeFingerprint.hash)) {
+      throw 'source volume ' + volume + ' differs from the source data already recorded in this project';
+    }
+    const names = new Set([...(prior.classes || []), ...classNames.filter(Boolean).map(String)]);
+    let avlRequired = prior.avlRequired === true ? true : (prior.avlRequired === false ? false : null);
+    if (avlRequired == null && source && source.rep && names.size) {
+      const queue = [...names], seen = new Set();
+      let fullyResolved = true, requiresAudio = false;
+      while (queue.length) {
+        const name = queue.shift(); if (!name || seen.has(name)) continue; seen.add(name);
+        const report = source.rep[name];
+        if (!report) { fullyResolved = false; continue; }
+        if (Number(report.kinds && report.kinds.sound) > 0) requiresAudio = true;
+        for (const dependency of report.classes || []) if (!seen.has(dependency)) queue.push(dependency);
+      }
+      // Unknown classes must not be treated as audio-free. Keep the flag null
+      // until a loaded source report proves the complete class closure.
+      if (fullyResolved) avlRequired = requiresAudio;
+    }
+    const record = {
+      wad: key, vol: volume || prior.vol || null,
+      lcsFingerprint: prior.lcsFingerprint || lcsFingerprint || null,
+      volumeFingerprint: prior.volumeFingerprint || volumeFingerprint || null,
+      classes: [...names].sort(), avlRequired,
+      avlFingerprint: prior.avlFingerprint || null,
+      legacy: !!prior.legacy && !lcsFingerprint && !volumeFingerprint
+    };
+    dependencies.sources[key] = record;
+    return record;
+  }
+  function rememberTargetDependency(w, use, avlRequired = false) {
+    const dependencies = dependencyTables(), key = String(w || ''), file = Viewer.files.find(f => String(f.name).toLowerCase() === key.toLowerCase());
+    const target = getWad(key), prior = dependencies.targets[key] || {};
+    const fingerprint = target && typeof EC?.fnv === 'function' ? { A: EC.fnv(target.A), B: EC.fnv(target.B) } : null;
+    const volumeFingerprint = fingerprintVolume(file);
+    if (prior.fingerprint && fingerprint && (prior.fingerprint.A !== fingerprint.A || prior.fingerprint.B !== fingerprint.B)) {
+      throw 'destination level ' + key + ' differs from the base data already recorded in this project';
+    }
+    if (prior.volumeFingerprint && volumeFingerprint && (prior.volumeFingerprint.bytes !== volumeFingerprint.bytes || prior.volumeFingerprint.hash !== volumeFingerprint.hash)) {
+      throw 'destination volume ' + (file && file.vol || key) + ' differs from the base data already recorded in this project';
+    }
+    const uses = new Set([...(prior.uses || []), ...(use ? [String(use)] : [])]);
+    dependencies.targets[key] = {
+      wad: key, vol: file && file.vol || prior.vol || null,
+      fingerprint: prior.fingerprint || fingerprint || null,
+      volumeFingerprint: prior.volumeFingerprint || volumeFingerprint || null,
+      uses: [...uses].sort(), avlRequired: !!(prior.avlRequired || avlRequired),
+      avlFingerprint: prior.avlFingerprint || null
+    };
+    return dependencies.targets[key];
+  }
+  function stampAddedRecord(targetWad, record) {
+    if (!record || !record.from || !record.from.w) return record;
+    const className = record.className || sourceClass(record) || null;
+    if (className) record.className = className;
+    record.sourceDependency = String(record.from.w);
+    if (String(record.from.w).toLowerCase() !== String(targetWad).toLowerCase()) {
+      rememberSourceDependency(record.from.w, className ? [className] : []);
+    }
+    rememberTargetDependency(targetWad, 'cross-level-copy');
+    return record;
+  }
+
   const srcCtx = w => SCx[w] || (SCx[w] = (() => {
     const g = getWad(w);
     return EC.SrcCtx(g.A, g.B);
@@ -299,6 +391,9 @@ export function installPrefabManager({
   // Ensure the target project's class list contains the required dependency.
   function ensureClass(tw, w, name) {
     const P = WS(tw), targetWad = getWad(tw), sourceWad = spLoad(w);
+    const sameWad = String(tw).toLowerCase() === String(w).toLowerCase();
+    const sourceDependency = sameWad ? {avlRequired:false} : rememberSourceDependency(w, [name]);
+    rememberTargetDependency(tw, 'imported-class', sourceDependency.avlRequired !== false);
     if (P.classes.some(k => k.from.name === name && k.from.w === w)) return null;
     // Lightweight embed/test hosts may not expose parsed class reports. In that
     // case retain the legacy reuse path for an already-present class rather
@@ -311,7 +406,7 @@ export function installPrefabManager({
     // is recorded with its private alias so patchLcs can bind the new instance
     // to that source-specific class instead of the destination's older one.
     if ((r.classes || []).length || (r.variants || []).length) {
-      P.classes.push({ from: { w, name }, variants: r.variants || [] });
+      P.classes.push({ from: { w, name }, sourceDependency: w, variants: r.variants || [] });
     }
     return null;
   }
@@ -348,6 +443,15 @@ export function installPrefabManager({
     if (!tw) { cl.innerHTML = ''; pfFor = null; return; }
     if (pfFor === T && !force && cl.options.length) return;
     pfFor = T;
+    const targetFile = Viewer.files.find(file => file && file.name === tw);
+    const previewRecord = targetFile && targetFile.projectPreviewTarget
+      ? (getProject()?.levelModels || []).find(record => record && record.id === targetFile.projectPreviewRecordId) : null;
+    const cleanStandalonePreview = !!(previewRecord && !previewRecord.targetLcm);
+    const cleanPreviewOwnClasses = new Set(['NinjaStartPoint']);
+    if (cleanStandalonePreview && previewRecord.copyHubSkyEnvironment) {
+      cleanPreviewOwnClasses.add('CustomSkydome');
+      cleanPreviewOwnClasses.add('SkydomeBlank');
+    }
     const ws = [tw, ...Viewer.files.map(f => f.name)
       .filter(n => /^\d+-\d+\.LCS$/i.test(n) && n !== tw)
       .sort((a, b) => a.localeCompare(b, 0, { numeric: true }))];
@@ -361,7 +465,7 @@ export function installPrefabManager({
       const s = spLoad(w), t = SP[tw];
       if (!s) continue;
       const own = w === tw, src = own ? s.first : s.pick;
-      const names = Object.keys(src).filter(n => t.cls.has(n)).sort();
+      const names = Object.keys(src).filter(n => t.cls.has(n) && (!own || !cleanStandalonePreview || cleanPreviewOwnClasses.has(n))).sort();
       if (!own) for (const n of Object.keys(s.first)) {
         if (!t.cls.has(n) && !na[n]) na[n] = { w, i: s.first[n], s };
       }
@@ -1140,6 +1244,7 @@ export function installPrefabManager({
         owner.lk.push([rg, targetRecord.id]);
       }
     });
+    recs.forEach(record => stampAddedRecord(tw, record));
     P.adds.push(...recs);
     const namedCount = recs.filter(r => r.namedCompanion).length;
     const reusedCount = skipNamed.size;
@@ -1158,9 +1263,9 @@ export function installPrefabManager({
     const deep = options.deep === undefined
       ? !!(Viewer.$('ed_deep') && Viewer.$('ed_deep').checked)
       : !!options.deep;
-    if (!deep) { P.adds.push(a); return base; }
+    if (!deep) { stampAddedRecord(tw, a); P.adds.push(a); return base; }
     const tree = linkTree(a.from.w, a.from.i);
-    if (tree.length < 2) { P.adds.push(a); return base; }
+    if (tree.length < 2) { stampAddedRecord(tw, a); P.adds.push(a); return base; }
     const L = srcLinks(a.from.w);
     const pos = n => {
       const o = L.ins + tree[n].i * 0x3c;
@@ -1205,7 +1310,7 @@ export function installPrefabManager({
     });
     const ids = new Set(recs.filter((r, n) => keep[n]).map(r => r.id));
     recs.forEach(r => { r.lk = r.lk.filter(l => ids.has(l[1])); });
-    recs.forEach((r, n) => { if (keep[n]) P.adds.push(r); });
+    recs.forEach((r, n) => { if (keep[n]) { stampAddedRecord(tw, r); P.adds.push(r); } });
     Viewer.$('ed_sum').textContent = 'copied ' + recs.filter((r, n) => keep[n]).length + ' linked object(s)'
       + (skipped.length ? '; skipped: ' + skipped.join(' | ') : '');
     return base;
@@ -1264,6 +1369,7 @@ export function installPrefabManager({
         const keep = a.lk || [];
         stripLinkRegs(a);
         a.lk = keep.filter(l => [...grp].some(y => y.id === l[1]));
+        stampAddedRecord(nw, a);
         N.adds.push(a);
       }
       Viewer.refresh();
@@ -1283,6 +1389,7 @@ export function installPrefabManager({
 
   return {
     srcEnt, sourceClass, ensureClass, pushAdds, stripLinkRegs, addMaxId,
+    rememberSourceDependency, rememberTargetDependency, stampAddedRecord,
     injectMoveControl, resetCaches, invalidateChecks,
     captureFavoriteGraph, pushFavoriteGraph, augmentNamedRuntimeCompanions,
     fillPrefabs, showRep, renderFavorites, saveFavorite, placeFavorite

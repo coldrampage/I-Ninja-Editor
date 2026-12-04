@@ -239,7 +239,7 @@ function verify(c0,A1,B1,relocs,skip){const bad=[];let c1;try{c1=wadCtx(A1,B1)}c
    const kb=blockOf(c0,v0);if(kb&&skip&&skip.has(kb[0])){checked++;continue}
    const i0=ins0.get(v0),i1=ins1.get(v1);if((i0===undefined)!==(i1===undefined)||(i0&&sig(i0)!==sig(i1)))bad.push('pointer at 0x'+hex(l)+' reaches a different instruction');checked++}
   else if(U1(l)!==v0)bad.push('non-code pointer at 0x'+hex(l)+' changed')}
- let nd=0,first=-1;for(let o=0;o<A0.length;o+=4)if(!changed.has(o)&&c0.U(o)!==U1(o)){nd++;if(first<0)first=o}
+ let nd=0,first=-1;for(let o=0;o+4<=A0.length&&o+4<=A1.length;o+=4)if(!changed.has(o)&&c0.U(o)!==U1(o)){nd++;if(first<0)first=o}
  if(nd)bad.push(nd+' unexpected changed words, first at 0x'+hex(first));
  const newRel=new Set();for(const o of c1.rel)if(o>=nlo&&o<nhi)newRel.add(o);const want=new Set(relocs);
  if(newRel.size!==want.size||[...want].some(o=>!newRel.has(o)))bad.push('new-region relocations differ ('+newRel.size+' vs '+want.size+')');

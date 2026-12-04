@@ -214,15 +214,15 @@ function sameGeometry(a, b) {
   return common / Math.min(ap.length, bp.length) >= 0.9;
 }
 
-const NO_MAP_APPEARANCE = /^(?:PopupHelp(?:2|Ninja)?|EnterRegionToActivateStrats|StreamCheckComplete)$/i;
-// Some classes are map helpers/controllers whose shared class-table references
-// are not their own visible model. They may still have legitimate spawned
-// children, so suppress only the root appearance and continue spawn traversal.
+const NO_MAP_APPEARANCE = /^(?:PopupHelp(?:2|Ninja)?|EnterRegionToActivateStrats|StreamCheckComplete|SoundPlayerRegion|CustomSkydome|SkydomeBlank)$/i;
+// Map controls, triggers and environment spawners are not static world geometry.
+// Do not infer a root model or traverse runtime-only helper/effect spawns for them.
 const NO_OWN_MODEL = /^(?:GrindRailHelper)$/i;
 function skipSpawnClass(name) {
-  return NO_MAP_APPEARANCE.test(name || '') || /^(?:DWExplode|DWBodyBit|KappaBodyBit)$/i.test(name || '') || (!/^FloatingTeleportCamera(?:Body|Arm)$/i.test(name || '') && /(?:Cutscene|Prompt|Dialog|Explosion|Explode|Flare|Smoke|Particle|Pickup|Debris|Chaser|Teleport|Restart|GeneratorPart|SpawnPickups|ComputerBit|Charging|SnapToParentLaser)/i.test(name || ''));
+  return NO_MAP_APPEARANCE.test(name || '') || /^(?:DWExplode|DWBodyBit|KappaBodyBit|SplitEffect)$/i.test(name || '') || (!/^FloatingTeleportCamera(?:Body|Arm)$/i.test(name || '') && /(?:Cutscene|Prompt|Dialog|Explosion|Explode|Flare|Smoke|Particle|Pickup|Debris|Chaser|Teleport|Restart|GeneratorPart|SpawnPickups|ComputerBit|Charging|SnapToParentLaser)/i.test(name || ''));
 }
 function noMapAppearance(name) { return NO_MAP_APPEARANCE.test(name || ''); }
+export function isNonRenderingMapClass(name) { return noMapAppearance(name); }
 
 // These local transforms mirror the placement calls in the spawned child's
 // entry routine. STRAT angles are fixed-point turns (4096 units = 360°), while
@@ -276,13 +276,22 @@ const INTACT_PREVIEW_MODELS = Object.freeze({
   BreakableComputerScreen: 'petescreens01'
 });
 
+// Saved duplicate-class metadata retains the retail class name alongside its
+// private alias. Re-attach that source identity when automatic previews are
+// rebuilt after a project reload.
+export function cloneAwareEntryModelQuery(q, project, wadName) {
+ const clone=project?.wads?.[wadName]?.mods?.[String(q?.i)]?.classClone;
+ const sourceClass=clone&&typeof clone.sourceClass==='string'?clone.sourceClass:'';
+ return sourceClass?{...q,sourceClass}:q;
+}
+
 export function resolveEntryModelSelection(AL, q, A, options = {}) {
   if (!AL || !q || !A || !Array.isArray(A) && !(A instanceof Uint8Array))
     return { group: null, groupOffset: [0,0,0], spawnedGroups: [], spawnedModels: [], reason: 'missing-input' };
   // These are map-control/trigger classes, not visible world props. PopupHelp
   // can spawn a temporary dialog helper at runtime; that helper is not part
   // of the static map appearance either.
-  if (noMapAppearance(q.n))
+  if (noMapAppearance(q.n) || noMapAppearance(q.sourceClass))
     return { group: null, groupOffset: [0,0,0], spawnedGroups: [], spawnedModels: [], spawnedChildren: [], reason: 'non-rendering-trigger', noMapAppearance: true };
 
   // For a static map view, objects with save-controlled damage variants start
@@ -308,10 +317,15 @@ export function resolveEntryModelSelection(AL, q, A, options = {}) {
   // Static map previews should represent the intact/default object, not an
   // unresolved collision-only, broken, or controller-state mesh. These
   // overrides are visual-only and do not modify the STRAT or game data.
-  const namedIntact = INTACT_PREVIEW_MODELS[q.n];
-  if (!result.group && namedIntact) {
+  const clonedSourceName = q.sourceClass && q.sourceClass !== q.n ? q.sourceClass : '';
+  const namedIntact = INTACT_PREVIEW_MODELS[q.n] || (clonedSourceName ? INTACT_PREVIEW_MODELS[clonedSourceName] : null);
+  // A private class alias can have several table references for the debris
+  // pieces as well as the intact object. For known breakable props, the clone
+  // must preview the same intact base model as its source class rather than a
+  // fragment selected from those indirect references.
+  if (namedIntact && (!result.group || !!clonedSourceName)) {
     const fallback = singleModelGroupByName(AL, namedIntact);
-    if (fallback) result = { group: fallback, reason: 'editor-intact-preview-asset-override', certainty: 'unique-intact-model-descriptor', previewOverride: true };
+    if (fallback) result = { group: fallback, reason: clonedSourceName ? 'editor-cloned-intact-preview-asset-override' : 'editor-intact-preview-asset-override', certainty: 'unique-intact-model-descriptor', previewOverride: true };
   }
   if (q.n === 'ForestBamboo3') {
     const fallback = singleVisualGroupForClass(AL, 'ForestBamboo3', 'bamboofull');

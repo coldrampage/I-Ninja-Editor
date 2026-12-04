@@ -3,7 +3,7 @@ import {
   parseVol, wadName, readWad, instances, parseLcm, parseColl, alphaProps,
   mergeBB, bbox, xboxVerts, xboxInstances, analyseStrats, bigbInfo
 } from './vol-core.js?v=step216-bundle-textures-1024';
-import { previewFrameIndex, previewUvOffset, previewUvRotation } from './material-preview.js?v=step216-bundle-textures-1024';
+import { previewFrameIndex, previewUvOffset, previewUvRotation } from './material-preview.js?v=step233-uv-rotation-direction';
 
 const $=id=>document.getElementById(id),cv=$('gl'),lc=$('lbl'),lg=lc.getContext('2d');
 const renderer=new THREE.WebGLRenderer({canvas:cv,antialias:true}),scene=new THREE.Scene();scene.background=new THREE.Color(0x14161a);
@@ -11,18 +11,21 @@ const camera=new THREE.PerspectiveCamera(70,1,.5,5000);camera.rotation.order='YX
 const root=new THREE.Group();scene.add(root);
 const clipMax=new THREE.Plane(new THREE.Vector3(0,-1,0),1000),clipMin=new THREE.Plane(new THREE.Vector3(0,1,0),1000);
 renderer.clippingPlanes=[clipMax,clipMin];
-let SCR={classes:{},levels:{},keys:{}},sel=null,mdown=null,tab='3d';
+let SCR={classes:{},levels:{},keys:{}},sel=null,mdown=null,tab='3d',scriptSelectionChanged=null;
 const esc=t=>String(t).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+const displayName=e=>String(e&&e.displayName||e&&e.n||'');
 const escAttr=t=>String(t).replace(/[&<>\"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',"'":'&#39;'}[c]));
 function scr(e){if(!SCR)return null;const x=SCR.levels[e.L]&&SCR.levels[e.L][e.i];if(!x)return null;const c=SCR.classes[x.k];return c?{c,r:x.r,l:x.l}:null}
 const byKey=()=>{const m={};for(const e of all)m[e.L+'#'+e.i]=e;return m};
-function regTxt(e,s,k){const lk=s.l.find(a=>a[0]==k);if(lk){if(lk[1]<0)return 'not linked (empty)';const t=byKey()[e.L+'#'+lk[1]];return '\u2192 #'+lk[1]+(t?' '+t.n:'')}return s.r[k]!==undefined?s.r[k]:'@'+k}
+function regTxt(e,s,k){const lk=s.l.find(a=>a[0]==k);if(lk){if(lk[1]<0)return 'not linked (empty)';const t=byKey()[e.L+'#'+lk[1]];return '\u2192 #'+lk[1]+(t?' '+displayName(t):'')}return s.r[k]!==undefined?s.r[k]:'@'+k}
 function fill(e,s,t){return t.replace(/@(\d+)/g,(m,k)=>regTxt(e,s,+k))}
 function wrap(t,n){const o=[];let l='';for(const w of t.split(' ')){if((l+' '+w).length>n&&l){o.push(l);l=w}else l=l?l+' '+w:w}if(l)o.push(l);return o}
-const shown=e=>show[e.n]&&(!$('rf').value||(()=>{const s=scr(e);return s&&s.c.tags.includes($('rf').value)})());
-let files=[],levels={},D=[],all=[],show={},mats=[],dynamicMats=[],textureBases=new Set(),collMat=null,entGroup=null,hov=null,need=true,drag=null;
-const filesChangedListeners = new Set();
+const shown=e=>show[displayName(e)]&&(!$('rf').value||(()=>{const s=scr(e);return s&&s.c.tags.includes($('rf').value)})());
+let files=[],levels={},projectPreviewLevels=new Map(),projectPreviewLoader=null,D=[],all=[],show={},mats=[],dynamicMats=[],textureBases=new Set(),collMat=null,entGroup=null,hov=null,need=true,drag=null;
+const filesChangedListeners = new Set(),loadedLevelsChangedListeners=new Set();
 function subscribeFilesChanged(callback){if(typeof callback!=='function')throw new TypeError('file-list listener must be a function');filesChangedListeners.add(callback);return()=>filesChangedListeners.delete(callback)}
+function subscribeLoadedLevelsChanged(callback){if(typeof callback!=='function')throw new TypeError('loaded-level listener must be a function');loadedLevelsChangedListeners.add(callback);return()=>loadedLevelsChangedListeners.delete(callback)}
+function notifyLoadedLevelsChanged(){for(const callback of loadedLevelsChangedListeners){try{callback(D)}catch(error){console.error('loaded-level listener failed',error)}}}
 // Optional callback for model/overlay geometry owned by the editor UI. Keeping this
 // as an explicit module hook avoids relying on replacing the global buildEnts binding.
 let entityOverlayRefresh = null;
@@ -34,6 +37,8 @@ function notifyEntityOverlayRefresh(){
  if(typeof entityOverlayRefresh!=='function')return;
  try{entityOverlayRefresh()}catch(e){console.error('entity overlay refresh failed',e)}
 }
+function setScriptSelectionChanged(callback){scriptSelectionChanged=typeof callback==='function'?callback:null}
+function notifyScriptSelectionChanged(){if(typeof scriptSelectionChanged!=='function')return;try{scriptSelectionChanged({name:scrSel,variant:scrVar,tab})}catch(e){console.error('script selection listener failed',e)}}
 export function setEntityOverlayRefresh(callback){
  entityOverlayRefresh=typeof callback==='function'?callback:null;
 }
@@ -147,7 +152,7 @@ function buildEnts(){if(entGroup){root.remove(entGroup);entGroup.traverse(o=>{if
  const vis=all.filter(shown);if(!vis.length){need=true;notifyEntityOverlayRefresh();return}entGroup=new THREE.Group();const C=new THREE.Color();
  const P=[],Q=[],seg=(a,z)=>{P.push(a[0],a[1],a[2],z[0],z[1],z[2]);Q.push(C.r,C.g,C.b,C.r,C.g,C.b)};
  const BK=byKey();if($('bx').checked||$('or').checked||$('pt').checked||$('lk').checked){const ed=[[0,1],[1,3],[3,2],[2,0],[4,5],[5,7],[7,6],[6,4],[0,4],[1,5],[2,6],[3,7]],bb=boundsAll();
-  for(const e of vis){C.set(col(e.n));
+  for(const e of vis){C.set(col(displayName(e))); 
    if($('bx').checked&&e.b){const b=e.b;let y0=b[1],y1=b[4];if(($('ex').checked&&y1-y0<=2.1||e.xzOnly)&&bb){y0=bb[1];y1=bb[4]}
     const circ=(cx,cy,cz,r,pl)=>{const N=32;for(let k=0;k<N;k++){const a=k/N*6.2832,c=k==N-1?0:(k+1)/N*6.2832,f=t=>pl==0?[cx+r*Math.cos(t),cy,cz+r*Math.sin(t)]:pl==1?[cx+r*Math.cos(t),cy+r*Math.sin(t),cz]:[cx,cy+r*Math.cos(t),cz+r*Math.sin(t)];seg(f(a),f(c))}};
     if(e.poly){const n=e.poly.length/3,v=i=>[e.poly[3*i],e.poly[3*i+2]];
@@ -166,7 +171,7 @@ function buildEnts(){if(entGroup){root.remove(entGroup);entGroup.traverse(o=>{if
   if(P.length){const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.Float32BufferAttribute(P,3));g.setAttribute('color',new THREE.Float32BufferAttribute(Q,3));
    entGroup.add(new THREE.LineSegments(g,new THREE.LineBasicMaterial({vertexColors:true})))}}
  {const pp=new Float32Array(vis.length*3),cc=new Float32Array(vis.length*3);
-  vis.forEach((e,i)=>{C.set(col(e.n));pp.set(e.p,i*3);cc.set([C.r,C.g,C.b],i*3)});
+  vis.forEach((e,i)=>{C.set(col(displayName(e))); pp.set(e.p,i*3);cc.set([C.r,C.g,C.b],i*3)});
   const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.BufferAttribute(pp,3));g.setAttribute('color',new THREE.BufferAttribute(cc,3));
   const pt=new THREE.Points(g,new THREE.PointsMaterial({vertexColors:true,size:6,sizeAttenuation:false}));pt.userData.kind='entpts';entGroup.add(pt)}
  root.add(entGroup);applyView();notifyEntityOverlayRefresh()}
@@ -179,9 +184,9 @@ function frameBounds(b){if(!Array.isArray(b)||b.length!==6||!b.every(Number.isFi
 function fit(){const b=boundsAll();if(!b)return;frameBounds(b)}
 function topView(){const b=boundsAll();if(!b)return;const c=gworld([(b[0]+b[3])/2,(b[1]+b[4])/2,(b[2]+b[5])/2]),sz=Math.max(b[3]-b[0],b[5]-b[2],10);
  camera.position.set(c.x,b[4]+sz*.9,c.z);pitch=-Math.PI/2+.001;yaw=0;setCam()}
-function refresh(){const base=D.flatMap(l=>l.ents.map(e=>({...e,L:l.id})));let extra=[];if(extraEntityProvider){try{extra=extraEntityProvider()||[]}catch(e){console.error('extra entity provider failed',e)}}all=base.concat(extra);const names={};all.forEach(e=>names[e.n]=(names[e.n]||0)+1);
- const old=show;show={};for(const n in names)show[n]=n in old?old[n]:(all.some(e=>e.n==n&&e.customModel)||all.some(e=>e.n==n&&e.b)||/Start|Check|Stream|Door|NextArea/.test(n));
- $('ctl').style.display='';const tip=n=>{const e=all.find(q=>q.n==n&&scr(q));if(!e)return'';const c=scr(e).c;return ' title="'+esc(c.tags.join(', ')+'\n'+fill(e,scr(e),c.brief)).replace(/"/g,'&quot;')+'"'};
+function refresh(){const base=D.flatMap(l=>l.ents.filter(e=>!e.projectPreviewHidden).map(e=>({...e,L:l.id})));let extra=[];if(extraEntityProvider){try{extra=extraEntityProvider()||[]}catch(e){console.error('extra entity provider failed',e)}}all=base.concat(extra);const names={};all.forEach(e=>{const n=displayName(e);names[n]=(names[n]||0)+1});
+ const old=show;show={};for(const n in names){const inheritsSourceVisibility=all.some(e=>displayName(e)==n&&Object.prototype.hasOwnProperty.call(old,e.n)&&old[e.n]);show[n]=n in old?old[n]:(inheritsSourceVisibility||all.some(e=>displayName(e)==n&&e.customModel)||all.some(e=>displayName(e)==n&&e.b)||/Start|Check|Stream|Door|NextArea/.test(n)||all.some(e=>displayName(e)==n&&/Start|Check|Stream|Door|NextArea/.test(e.n||'')));}
+ $('ctl').style.display='';const tip=n=>{const e=all.find(q=>displayName(q)==n&&scr(q));if(!e)return'';const c=scr(e).c;return ' title="'+esc(c.tags.join(', ')+'\n'+fill(e,scr(e),c.brief)).replace(/"/g,'&quot;')+'"'};
  $('names').innerHTML=Object.keys(names).sort().map(n=>'<label style="color:'+col(n)+'"'+tip(n)+'><input type=checkbox data-n="'+n+'"'+(show[n]?' checked':'')+'> '+n+' ('+names[n]+')</label>').join('');
  const tags=new Set();for(const e of all){const s=scr(e);if(s)s.c.tags.forEach(t=>tags.add(t))}const cur=$('rf').value;
  $('rf').innerHTML='<option value="">any role</option>'+[...tags].sort().map(t=>'<option'+(t==cur?' selected':'')+'>'+t+'</option>').join('');
@@ -189,13 +194,92 @@ function refresh(){const base=D.flatMap(l=>l.ents.map(e=>({...e,L:l.id})));let e
  buildEnts();applyView()}
 
 // ---- file handling
+function isProjectPreviewOnlyLevel(id){
+ const level=levels[id];if(!level)return false;
+ const members=Object.values(level).filter(Boolean);
+ return members.length>0&&members.every(file=>file.projectPreviewTarget===true);
+}
+function hasRealArchiveLevel(id){
+ const level=levels[id];if(!level)return false;
+ return Object.values(level).some(file=>file&&!file.projectPreviewTarget);
+}
+function renderLevelList(){
+ const ids=Object.keys(levels).filter(id=>!isProjectPreviewOnlyLevel(id)).sort((a,b)=>a.localeCompare(b,0,{numeric:true}));
+ const virtual=[...projectPreviewLevels.values()].filter(entry=>entry&&entry.id&&!hasRealArchiveLevel(entry.id)).sort((a,b)=>String(a.id).localeCompare(String(b.id),0,{numeric:true}));
+ const realRows=ids.map(id=>{const f=levels[id].LCM||levels[id].LCS;let nm='';try{nm=wadName(f.buf,f)}catch(e){}
+  return'<label><input type=checkbox data-l="'+esc(id)+'"> '+esc(id)+' <span style="color:#888">'+esc(nm)+(levels[id].LCS?'':' (no LCS)')+(levels[id].LCM?'':' (no LCM)')+((levels[id].LCS||levels[id].LCM).vol?' ['+esc((levels[id].LCS||levels[id].LCM).vol)+']':'')+'</span></label>'});
+ const virtualRows=virtual.map(entry=>'<label><input type=checkbox data-l="'+esc(entry.id)+'"> '+esc(entry.id)+' <span style="color:#a8c5e8">'+esc(entry.name||'Standalone project level')+' · project preview (not built)</span></label>');
+ const total=ids.length+virtual.length;
+ $('lv').innerHTML=realRows.concat(virtualRows).join('')||'no levels (.LCS/.LCM) or standalone project previews found';
+ for(const i of['load','all','none'])$(i).disabled=!total;
+ $('st').textContent=files.length+' files, '+ids.length+' archive levels'+(virtual.length?', '+virtual.length+' standalone project preview(s) (not built)':'');
+}
+function setProjectPreviewLevels(entries=[],onOpen=null){
+ const next=new Map();
+ for(const entry of Array.isArray(entries)?entries:[]){
+  const id=String(entry&&entry.id||'').trim();
+  if(!/^\d+-\d+$/.test(id)||next.has(id))continue;
+  next.set(id,{...entry,id});
+ }
+ projectPreviewLevels=next;projectPreviewLoader=typeof onOpen==='function'?onOpen:null;renderLevelList();
+ return {registered:next.size,hiddenByArchive:[...next.keys()].filter(id=>hasRealArchiveLevel(id))};
+}
+function setProjectPreviewTargets(entries=[]){
+ const requested=[];
+ for(const entry of Array.isArray(entries)?entries:[]){
+  const file=entry&&entry.file,id=String(entry&&entry.id||'').trim();
+  if(!file||!/^[0-9]{2}-[0-9]{2}\.(?:LCS|LCM)$/i.test(String(file.name||''))||!/^\d{2}-\d{2}$/.test(id))continue;
+  if(String(file.name).toLowerCase()!==(id+(/\.LCM$/i.test(file.name)?'.LCM':'.LCS')).toLowerCase())continue;
+  if(hasRealArchiveLevel(id))continue;
+  requested.push({...file,projectPreviewTarget:true,projectPreviewRecordId:entry.recordId||file.projectPreviewRecordId||'',projectPreviewSource:entry.sourceName||file.projectPreviewSource||''});
+ }
+ const current=files.filter(file=>file&&file.projectPreviewTarget),same=current.length===requested.length&&requested.every(next=>current.some(old=>old.name.toLowerCase()===next.name.toLowerCase()&&old.vol===next.vol&&old.buf===next.buf&&old.off===next.off&&old.size===next.size&&old.projectPreviewRecordId===next.projectPreviewRecordId&&old.projectPreviewSource===next.projectPreviewSource));
+ if(!same)setFiles([...files.filter(file=>!file.projectPreviewTarget),...requested]);
+ return {registered:requested.length,changed:!same};
+}
 function setFiles(list){files=list;levels={};
  for(const f of files){const m=/^(\d+-\d+)\.(LCS|LCM)$/i.exec(f.name);if(m)(levels[m[1]]=levels[m[1]]||{})[m[2].toUpperCase()]=f}
- const ids=Object.keys(levels).sort((a,b)=>a.localeCompare(b,0,{numeric:true}));
- $('lv').innerHTML=ids.map(id=>{const f=levels[id].LCM||levels[id].LCS;let nm='';try{nm=wadName(f.buf,f)}catch(e){}
-  return'<label><input type=checkbox data-l="'+id+'"> '+id+' <span style="color:#888">'+nm+(levels[id].LCS?'':' (no LCS)')+(levels[id].LCM?'':' (no LCM)')+((levels[id].LCS||levels[id].LCM).vol?' ['+(levels[id].LCS||levels[id].LCM).vol+']':'')+'</span></label>'}).join('')||'no levels (.LCS/.LCM) found';
- for(const i of['load','all','none'])$(i).disabled=!ids.length;$('st').textContent=files.length+' files, '+ids.length+' levels';
+ renderLevelList();
  for(const callback of filesChangedListeners){try{callback(files)}catch(error){console.error('file-list listener failed',error)}}}
+function registerBuiltWads(volumeName,wadMap){
+ const volume=String(volumeName||'').trim(),entries=Object.entries(wadMap||{}).filter(([name])=>/\.(?:LCS|LCM)$/i.test(name));
+ if(!volume)throw new Error('built WAD registration requires a destination VOL name');
+ const original=files.filter(f=>!f.projectBuildOutput&&!f.projectPreviewTarget),replaced=new Set(entries.map(([name])=>name.toLowerCase()+'|'+volume.toLowerCase()));
+ const keptDerived=files.filter(f=>f.projectBuildOutput&&!replaced.has(String(f.name||'').toLowerCase()+'|'+String(f.vol||'').toLowerCase()));
+ const added=[],conflicts=[],derived=[];
+ for(const [name,value] of entries){
+  const existing=original.find(f=>f&&String(f.name||'').toLowerCase()===name.toLowerCase());
+  if(existing){conflicts.push(name);continue}
+  let bytes;
+  if(value instanceof ArrayBuffer)bytes=new Uint8Array(value);
+  else if(ArrayBuffer.isView(value))bytes=new Uint8Array(value.buffer,value.byteOffset,value.byteLength);
+  else throw new TypeError('built WAD '+name+' is not binary data');
+  const buffer=bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength);
+  derived.push({name,off:0,size:buffer.byteLength,buf:buffer,vol:volume,projectBuildOutput:true});added.push(name);
+ }
+ setFiles([...original,...keptDerived,...derived]);
+ return {added,conflicts};
+}
+function decodeArchiveLevel(id,L=levels[id]){
+ if(!L)throw new Error('archive level '+id+' is not loaded');
+ let ents=[];
+ if(L.LCS){
+  const w=readWad(L.LCS.buf,L.LCS);ents=instances(w[0],w[1]);
+  if(!SCR.levels[id]){try{const r=analyseStrats(w[0],w[1],SCR.classes);if(r){SCR.levels[id]=r;SCR.keys[id]=r.keys}}catch(e){console.error('script analysis',e)}}
+ }
+ let geo=null,coll=null;
+ if(L.LCM){const[A,B]=readWad(L.LCM.buf,L.LCM);geo=parseLcm(A,B);coll=parseColl(A)}
+ return {id,ents,geo,coll,bb:mergeBB(geo?geo.bufs.map(b=>bbox(b.pos)):[],coll&&bbox(coll.pos))};
+}
+function openProjectPreviewLevel(id,options={}){
+ id=String(id||'').trim();
+ if(!projectPreviewLevels.has(id)||!isProjectPreviewOnlyLevel(id)||!levels[id]?.LCS?.projectPreviewTarget)return false;
+ clearScene();D=[];sel=null;inspect(null);
+ const lv=decodeArchiveLevel(id,levels[id]),visible=options.visibleClasses==null?null:new Set(options.visibleClasses);
+ if(visible)for(const entity of lv.ents)entity.projectPreviewHidden=!visible.has(entity.n);
+ lv.projectPreviewLevel=true;D.push(lv);buildLevel(id,lv);refresh();fit();notifyLoadedLevelsChanged();
+ return true;
+}
 function open_(ab,name){try{const fs=parseVol(ab);fs.forEach(f=>{f.buf=ab;f.vol=name||'vol'});setFiles(fs)}catch(e){$('st').textContent='error: '+e}}
 // several .vol files can be loaded together (every file keeps its own volume buffer + name); a volume opened again replaces its old copy
 function addVolumes(vols){const keep=files.filter(f=>f.vol&&!vols.some(v=>v.name.toLowerCase()===f.vol.toLowerCase())),list=[...keep],seen=new Set(list.map(f=>f.name.toLowerCase())),dup=[];
@@ -220,20 +304,29 @@ async function openFiles(fs){const js=fs.filter(f=>/\.json$/i.test(f.name));for(
  for(const f of fs){try{const u8=new Uint8Array(await f.arrayBuffer()),i=bigbInfo(u8);
   if(/\.xbm$/i.test(f.name)){const pts=xboxVerts(u8);D.push({id:f.name,ents:[],pts,bb:bbox(pts)});msg.push(f.name+' ('+i.name+', wad v'+i.ver+'): '+pts.length/3+' map vertices')}
   else{const ents=xboxInstances(u8);D.push({id:f.name,ents,bb:null});msg.push(f.name+' ('+i.name+', wad v'+i.ver+'): '+ents.length+' instances, '+ents.filter(e=>e.b).length+' boxes')}}catch(e){msg.push(f.name+': '+e)}}
- $('st').textContent=msg.join('\n');D.forEach(l=>buildLevel(l.id,l));refresh();fit()}
+ $('st').textContent=msg.join('\n');D.forEach(l=>buildLevel(l.id,l));refresh();fit();notifyLoadedLevelsChanged()}
 $('file').onchange=e=>openFiles([...e.target.files]);
 window.ondragover=e=>e.preventDefault();window.ondrop=e=>{e.preventDefault();dropFiles(e.dataTransfer).then(f=>openFiles(f))};
 $('dirbtn').onclick=()=>$('dirpick').click();$('dirpick').onchange=e=>{const f=[...e.target.files].filter(x=>WANT.test(x.name));e.target.value='';if(!f.length){$('st').textContent='no .vol / .avl files in that folder';return}openFiles(f)};
 $('load').onclick=async()=>{const ids=[...document.querySelectorAll('#lv input:checked')].map(i=>i.dataset.l);if(!ids.length)return;
+ const previewIds=ids.filter(id=>projectPreviewLevels.has(id)&&(!levels[id]||isProjectPreviewOnlyLevel(id)));
+ const archiveIds=ids.filter(id=>!!levels[id]&&!isProjectPreviewOnlyLevel(id));
+ if(!archiveIds.length&&previewIds.length){
+  clearScene();D=[];refresh();notifyLoadedLevelsChanged();
+  const id=previewIds[0],entry=projectPreviewLevels.get(id);
+  try{
+   if(typeof projectPreviewLoader!=='function'||projectPreviewLoader(id,entry)===false)throw new Error('the saved .inilevel preview could not be restored; open Level Models to inspect its bundle');
+   notifyLoadedLevelsChanged();$('st').textContent=id+': standalone project preview opened ('+(entry.name||'imported level model')+'). The editable virtual target is still not a built LCM/LCS; Build creates the new LCM/LCS/PCA from the unchanged retail archives.';
+  }catch(error){$('st').textContent=id+': '+(error&&error.message||error);console.error(error)}
+  return;
+ }
+ if(!archiveIds.length)return;
  clearScene();D=[];const info=[];
- for(const id of ids){$('st').textContent='loading '+id+'...';await new Promise(r=>setTimeout(r));
-  try{const L=levels[id];let ents=[];if(L.LCS){const w=readWad(L.LCS.buf,L.LCS);ents=instances(w[0],w[1]);
-   if(!SCR.levels[id]){$('st').textContent='analysing scripts in '+id+'...';await new Promise(r=>setTimeout(r));try{const r=analyseStrats(w[0],w[1],SCR.classes);if(r){SCR.levels[id]=r;SCR.keys[id]=r.keys}}catch(e){console.error('script analysis',e)}}};let geo=null,coll=null;
-   if(L.LCM){const[A,B]=readWad(L.LCM.buf,L.LCM);geo=parseLcm(A,B);coll=parseColl(A)}
-   const lv={id,ents,geo,coll,bb:mergeBB(geo?geo.bufs.map(b=>bbox(b.pos)):[],coll&&bbox(coll.pos))};D.push(lv);buildLevel(id,lv);
-   info.push(id+': '+(geo?geo.tris+' tris, '+geo.parts+' parts'+(geo.missed?' ('+geo.missed+' unparsed)':'')+(geo.cov!=geo.tot?' [index coverage '+geo.cov+'/'+geo.tot+']':'')+', '+Object.values(geo.texs).filter(Boolean).length+' textures':'no geometry')+(coll?', '+coll.mat.length+' collision tris':'')+', '+ents.length+' entities')}
+ for(const id of archiveIds){$('st').textContent='loading '+id+'...';await new Promise(r=>setTimeout(r));
+  try{$('st').textContent='analysing '+id+'...';await new Promise(r=>setTimeout(r));const lv=decodeArchiveLevel(id,levels[id]);D.push(lv);buildLevel(id,lv);
+   info.push(id+': '+(lv.geo?lv.geo.tris+' tris, '+lv.geo.parts+' parts'+(lv.geo.missed?' ('+lv.geo.missed+' unparsed)':'')+(lv.geo.cov!=lv.geo.tot?' [index coverage '+lv.geo.cov+'/'+lv.geo.tot+']':'')+', '+Object.values(lv.geo.texs).filter(Boolean).length+' textures':'no geometry')+(lv.coll?', '+lv.coll.mat.length+' collision tris':'')+', '+lv.ents.length+' entities')}
   catch(e){$('st').textContent=id+': '+e;console.error(e);return}}
- refresh();fit();$('st').textContent=info.join('\n')};
+ refresh();fit();$('st').textContent=info.join('\n');notifyLoadedLevelsChanged()};
 
 // ---- Scripts tab: every class in the analysed levels, including ones that are only spawned by other scripts
 let scrIx=null,scrSel=null,scrVar=null,scrInst='',scrMsg=null,scrIxKey='';const scrHay=new Map(),sendsCache=new Map();
@@ -277,7 +370,7 @@ function scrBuild(){const ix=ixGet(),q=$('sq').value.toLowerCase().trim(),tg=$('
   return'<div class="it'+(nm===scrSel?' sel':'')+'" data-n="'+esc(nm)+'"><b style="color:'+col(nm)+'">'+esc(nm)+'</b> <span class=dim>'+(g.placed?'\u00d7'+g.placed:(sp?'<span style="color:#fa4">spawned only</span>':'unused'))+'</span><div class=dim>'+esc(c0.tags.join(' \u00b7 '))+'</div></div>'}).join('');
  if(!ix.by[scrSel]||!names.includes(scrSel))scrSel=names[0]||null;scrDetail()}
 function scrLink(n){return ixGet().by[n]?'<a data-c="'+esc(n)+'">'+esc(n)+'</a>':esc(n)}
-function scrDetail(){const P=$('sdet'),g=scrIx&&scrIx.by[scrSel];if(!g){P.innerHTML='<p class=dim>Select a class on the left.</p>';return}
+function scrDetail(){const P=$('sdet'),g=scrIx&&scrIx.by[scrSel];if(!g){P.innerHTML='<p class=dim>Select a class on the left.</p>';notifyScriptSelectionChanged();return}
  const vars=Object.values(g.vars);if(!scrVar||!g.vars[scrVar])scrVar=vars.slice().sort((a,b)=>b.inst.length-a.inst.length)[0].k;
  const v=g.vars[scrVar],c=SCR.classes[v.k],lv=+$('sdl').value;
  if(scrInst&&!v.inst.some(x=>x[0]+'#'+x[1]===scrInst))scrInst='';
@@ -299,7 +392,7 @@ function scrDetail(){const P=$('sdet'),g=scrIx&&scrIx.by[scrSel];if(!g){P.innerH
  const nr=Object.keys(c.roles).length;
  if(nr){h+='<b>Initial registers</b><table>';for(let k=0;k<nr;k++){const ro=c.roles[k]||{};h+='<tr><td>r'+k+'</td><td>'+(s?esc(regTxt(s.e,s,k)):'')+'</td><td class=dim>'+esc(ro.note||'')+'</td></tr>'}h+='</table>'}
  for(const hd of c.handlers.concat(c.subs)){const t=fl(hd.t[lv]);h+='<details data-id="'+hd.id+'"'+(hd.id==='entry'||c.handlers.length<3?' open':'')+'><summary>'+esc(hd.id)+' &mdash; '+esc(hd.on)+'</summary><pre>'+(t.trim()?linkText(t):'<span class=dim>(nothing at this detail level)</span>')+'</pre></details>'}
- h+='<div class=dim>Native names are the PS2 catalog names carried over by index; treat non-Strat/Wad/Math/Anim names as hints. @k = initial register k of the instance.</div>';P.innerHTML=h}
+ h+='<div class=dim>Native names are the PS2 catalog names carried over by index; treat non-Strat/Wad/Math/Anim names as hints. @k = initial register k of the instance.</div>';P.innerHTML=h;notifyScriptSelectionChanged()}
 function goEnt(k){showTab('3d');if(byKey()[k])goto_(k);else $('st').textContent='level '+k.split('#')[0]+' is not loaded in the 3D view - load it to see this entity'}
 $('tb3').onclick=()=>showTab('3d');$('tbs').onclick=()=>showTab('scr');
 $('sq').oninput=scrBuild;$('stg').onchange=scrBuild;$('sso').onchange=scrBuild;
@@ -341,13 +434,13 @@ cv.onmousemove=e=>{if(drag){const dx=e.clientX-drag.x,dy=e.clientY-drag.y;drag.x
 cv.ondblclick=e=>{const q=nearest(e.clientX,e.clientY);if(q){camera.position.copy(gworld(q.p)).addScaledVector(fwd(),-Math.max(15,Math.sqrt(q.r)||15));need=true}};
 const fmtP=p=>p.s?'"'+p.s+'"':p.v<65536?String(p.v):(()=>{const f=new Float32Array(new Uint32Array([p.v]).buffer)[0];return isFinite(f)&&Math.abs(f)>1e-4&&Math.abs(f)<1e7?f.toFixed(2)+'f':'0x'+p.v.toString(16)})();
 function inspect(q){const P=$('insp');if(!q){P.style.display='none';return}const s=scr(q),lv=+$('dl').value;P.style.display='block';
- let h='<span class=x data-inspector-close>\u2715</span><h3 style="color:'+col(q.n)+'">'+esc(q.n)+(q.to?' \u2192 '+esc(q.to):'')+'</h3><div class=dim>'+q.L+' #'+q.i+' &nbsp; pos '+q.p.join(', ')+' &nbsp; yaw '+(q.r/4096*360).toFixed(0)+'\u00b0</div>';
+ let h='<span class=x data-inspector-close>\u2715</span><h3 style="color:'+col(displayName(q))+'">'+esc(displayName(q))+(q.to?' \u2192 '+esc(q.to):'')+'</h3><div class=dim>'+q.L+' #'+q.i+' &nbsp; pos '+q.p.join(', ')+' &nbsp; yaw '+(q.r/4096*360).toFixed(0)+'\u00b0</div>';
  if(!s){h+='<p class=dim>No script info for this entity'+'.</p>'}
  else{const c=s.c,B=byKey();h+='<div>'+c.tags.map(t=>'<span class=tag>'+esc(t)+'</span>').join('')+'</div><p>'+linkText(fill(q,s,c.brief))+'</p>';
   if(s.r.length){h+='<b>Registers</b><table>';s.r.forEach((v,k)=>{const ro=c.roles[k]||{};const lk=s.l.find(a=>a[0]==k);
    h+='<tr><td>r'+k+'</td><td>'+(lk?'<a data-goto-key="'+escAttr(q.L+'#'+lk[1])+'">'+esc(regTxt(q,s,k))+'</a>':esc(v))+'</td><td class=dim>'+esc(ro.note||'')+'</td></tr>'});h+='</table>'}
   const inc=all.filter(o=>{const t=scr(o);return t&&o.L==q.L&&t.l.some(a=>a[1]==q.i)});
-  if(inc.length)h+='<p><b>Referenced by</b> '+inc.map(o=>'<a data-goto-key="'+escAttr(o.L+'#'+o.i)+'">#'+o.i+' '+esc(o.n)+'</a>').join(', ')+'</p>';
+  if(inc.length)h+='<p><b>Referenced by</b> '+inc.map(o=>'<a data-goto-key="'+escAttr(o.L+'#'+o.i)+'">#'+o.i+' '+esc(displayName(o))+'</a>').join(', ')+'</p>';
   if(c.spawns.length)h+='<p><b>Spawns</b> '+c.spawns.map(scrLink).join(', ')+'</p>';
   h+='<p><a data-c="'+esc(c.name)+'">open in Scripts tab</a></p>';
   for(const hd of c.handlers.concat(c.subs)){const t=fill(q,s,hd.t[lv]);h+='<details data-id="'+hd.id+'"'+(hd.id=='entry'||c.handlers.length<3?' open':'')+'><summary>'+esc(hd.id)+' &mdash; '+esc(hd.on)+'</summary><pre>'+(t.trim()?linkText(t):'<span class=dim>(nothing at this detail level)</span>')+'</pre></details>'}
@@ -357,14 +450,14 @@ function goto_(k){const q=byKey()[k];if(!q)return;sel=q;inspect(q);camera.positi
 $('insp').addEventListener('click',e=>{const t=e.target?.closest?.('[data-inspector-close],[data-goto-key]');if(!t)return;if(t.hasAttribute('data-inspector-close')){sel=null;inspect(null);need=true;return}goto_(t.dataset.gotoKey)});
 function tipUpdate(){const c=ggame(camera.position),q=hov;
  $('tip').textContent='cam '+c.map(v=>v.toFixed(1)).join(', ')+'  speed '+speed.toFixed(1)+
-  (q?'\n'+q.n+(q.to?' \u2192 '+q.to:'')+'  ['+q.L+' #'+q.i+']\npos '+q.p.join(', ')+'\nyaw '+(q.r/4096*360).toFixed(0)+'\u00b0'+(q.params&&q.params.length?'\nregs '+q.params.slice(0,8).map(fmtP).join('  '):'')+(q.path?'\npath '+q.path.length+' nodes':'')+(()=>{const s=scr(q);if(!s)return'';let o='\n\u2500 '+s.c.tags.join(' \u00b7 ');for(const l of wrap(fill(q,s,s.c.brief),64).slice(0,4))o+='\n  '+l;
+  (q?'\n'+displayName(q)+(q.to?' \u2192 '+q.to:'')+'  ['+q.L+' #'+q.i+']\npos '+q.p.join(', ')+'\nyaw '+(q.r/4096*360).toFixed(0)+'\u00b0'+(q.params&&q.params.length?'\nregs '+q.params.slice(0,8).map(fmtP).join('  '):'')+(q.path?'\npath '+q.path.length+' nodes':'')+(()=>{const s=scr(q);if(!s)return'';let o='\n\u2500 '+s.c.tags.join(' \u00b7 ');for(const l of wrap(fill(q,s,s.c.brief),64).slice(0,4))o+='\n  '+l;
  s.r.slice(0,8).forEach((v,k)=>{o+='\n  r'+k+' = '+regTxt(q,s,k)+((s.c.roles[k]||{}).note?'   ('+s.c.roles[k].note.split(',')[0]+')':'')});return o+'\n  (click for full script)'})()+(q.b?'\nshape '+(q.pathbox?'path box, '+(q.xzOnly?'XZ only':'3D'):(['box, XZ only','box','cylinder, infinite','cylinder','sphere','polygon, XZ only','polygon'][q.shape]||'?')+(q.poly?', '+q.poly.length/3+' verts':'')+' (type '+q.shape+')')+'\nbox '+q.b.join(', ')+'\nsize '+[0,1,2].map(i=>(q.b[i+3]-q.b[i]).toFixed(1)).join(' x '):''):'')}
 function selOverlay(){if(!sel)return;const a=project(sel.p);lg.strokeStyle='#ff0';lg.lineWidth=2;lg.beginPath();lg.arc(a.x,a.y,10,0,6.3);lg.stroke();
  const s=scr(sel),B=byKey();if(s)for(const[,t]of s.l){const o=B[sel.L+'#'+t];if(!o)continue;const b=project(o.p);lg.strokeStyle='#0ff';lg.beginPath();lg.moveTo(a.x,a.y);lg.lineTo(b.x,b.y);lg.stroke();lg.beginPath();lg.arc(b.x,b.y,7,0,6.3);lg.stroke()}
  for(const o of all){const t=scr(o);if(t&&o.L==sel.L&&t.l.some(x=>x[1]==sel.i)){const b=project(o.p);lg.strokeStyle='#f80';lg.beginPath();lg.moveTo(b.x,b.y);lg.lineTo(a.x,a.y);lg.stroke();lg.beginPath();lg.arc(b.x,b.y,7,0,6.3);lg.stroke()}}}
 function labels(){lg.clearRect(0,0,lc.width,lc.height);selOverlay();if(typeof triggerOverlayRender==='function'&&sel){try{triggerOverlayRender({ctx:lg,project,selected:sel})}catch(e){console.error('trigger overlay render failed',e)}}if(typeof pathOverlayRender==='function'&&sel){try{pathOverlayRender({ctx:lg,project,selected:sel})}catch(e){console.error('path overlay render failed',e)}}if(!$('l').checked||!all.length)return;const md=+$('ld').value||250,cp=camera.position,L=[];
  for(const q of all){if(!shown(q))continue;const w=gworld(q.p),d=w.distanceTo(cp);if(d>md)continue;const s=w.project(camera);if(s.z>1||s.z<-1)continue;
-  const x=(s.x+1)/2*innerWidth,y=(1-s.y)/2*innerHeight;if(x<0||y<0||x>innerWidth||y>innerHeight)continue;L.push([d,x,y,q.n+(q.to?' \u2192 '+q.to:'')+(()=>{if(!$('ls').checked)return'';const s=scr(q);if(!s)return'';const t=fill(q,s,s.c.brief);return' \u2014 '+(t.length>70?t.slice(0,68)+'\u2026':t)})()])}
+  const x=(s.x+1)/2*innerWidth,y=(1-s.y)/2*innerHeight;if(x<0||y<0||x>innerWidth||y>innerHeight)continue;L.push([d,x,y,displayName(q)+(q.to?' \u2192 '+q.to:'')+(()=>{if(!$('ls').checked)return'';const s=scr(q);if(!s)return'';const t=fill(q,s,s.c.brief);return' \u2014 '+(t.length>70?t.slice(0,68)+'\u2026':t)})()])}
  L.sort((a,b)=>a[0]-b[0]);lg.font='11px sans-serif';
  for(const[d,x,y,n]of L.slice(0,200)){lg.fillStyle='#000a';const w=lg.measureText(n).width;lg.fillRect(x+4,y-14,w+4,13);lg.fillStyle=col(n);lg.fillText(n,x+6,y-4)}}
 let last=performance.now();
@@ -395,13 +488,18 @@ function retexture(id,off,img){const lv=D.find(x=>x.id===id);if(lv&&lv.geo&&lv.g
 const viewerApiBindings = {
   get retexture() { return retexture; },
   get subscribeFilesChanged() { return subscribeFilesChanged; },
+  get subscribeLoadedLevelsChanged() { return subscribeLoadedLevelsChanged; },
   get setExtraEntityProvider() { return setExtraEntityProvider; },
   get setEntityOverlayUpdater() { return setEntityOverlayUpdater; },
   get $() { return $; },
-  get D() { return D; }, set D(value) { D = value; },
+  get D() { return D; }, set D(value) { D = value; notifyLoadedLevelsChanged(); },
   get SCR() { return SCR; }, set SCR(value) { SCR = value; },
   get V3() { return V3; },
   get addVolumes() { return addVolumes; },
+  get registerBuiltWads() { return registerBuiltWads; },
+  get setProjectPreviewLevels() { return setProjectPreviewLevels; },
+  get setProjectPreviewTargets() { return setProjectPreviewTargets; },
+  get openProjectPreviewLevel() { return openProjectPreviewLevel; },
   get analyseLevel() { return analyseLevel; },
   get all() { return all; }, set all(value) { all = value; },
   get buildEnts() { return buildEnts; }, set buildEnts(value) { buildEnts = value; },
@@ -435,6 +533,7 @@ const viewerApiBindings = {
   get scrDetail() { return scrDetail; }, set scrDetail(value) { scrDetail = value; },
   get scrIx() { return scrIx; }, set scrIx(value) { scrIx = value; },
   get scrSel() { return scrSel; }, set scrSel(value) { scrSel = value; },
+  get setScriptSelectionChanged() { return setScriptSelectionChanged; },
   get scrVar() { return scrVar; }, set scrVar(value) { scrVar = value; },
   get sel() { return sel; }, set sel(value) { sel = value; },
   get show() { return show; }, set show(value) { show = value; },

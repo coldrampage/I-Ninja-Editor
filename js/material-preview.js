@@ -43,10 +43,14 @@ export function previewUvOffset(layer, elapsedMs) {
 }
 
 // Kind-7 rotation velocity/offset are radians and radians per second in the
-// native layered-material record. Keep the unwrapped angle: THREE's texture
-// transform is periodic, and avoiding modulo here preserves exact phase data.
+// native layered-material record. The native renderer and Three.js use mirrored
+// V-axis conventions for texture coordinates, so the same UV-space rotation
+// has the opposite signed angle in THREE.Texture.rotation. Negate the complete
+// angle (phase as well as rate), not just the velocity. Keep it unwrapped:
+// THREE's texture transform is periodic and modulo would discard phase data.
 export function previewUvRotation(layer, elapsedMs) {
   const seconds = Math.max(0, finite(elapsedMs)) / 1000;
   const data = layer && typeof layer === 'object' ? layer : {};
-  return finite(data.rotationOffset) + finite(data.rotationVelocity) * seconds;
+  const angle = finite(data.rotationOffset) + finite(data.rotationVelocity) * seconds;
+  return angle === 0 ? 0 : -angle;
 }

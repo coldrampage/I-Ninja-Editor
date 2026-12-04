@@ -1,7 +1,8 @@
 import { installTriggerEditor } from './trigger-editor.js?v=step16-cylinder-resize';
 import { installPathEditor } from './path-editor.js?v=step216-bundle-textures-1024';
 import { decodeXboxAdpcm, encodeXboxAdpcm } from './audio-preview.js?v=step38-music-preview-replacement';
-import { IA } from './strat-assembler.js?v=step216-bundle-textures-1024';
+import { IA } from './strat-assembler.js?v=step231-duplicate-class-null-fix';
+import { siWad } from './vol-core.js?v=step216-bundle-textures-1024';
 // Entity inspector, transforms, register editing, link reassignment and entity copy/paste.
 // All application state and cross-feature operations are injected by the coordinator.
 export function installEntityEditor({
@@ -127,10 +128,12 @@ export function installEntityEditor({
       }
     };
     for (const P of Object.values(project.wads || {})) {
-      for (const edit of Object.values(P.mods || {})) inspectEdits(edit && edit.sounds);
+      for (const edit of Object.values(P.mods || {})) { inspectEdits(edit && edit.sounds); inspectEdits(edit && edit.classClone && edit.classClone.soundOverrides); }
       for (const add of P.adds || []) inspectEdits(add && add.sounds);
       for (const id of Object.values(P.music || {})) if (id) used.add(String(id));
+      for (const id of Object.values(P.sounds || {})) if (id) used.add(String(id));
     }
+    for (const script of Object.values(project.scripts || {})) inspectEdits(script && script.sounds);
     inspectEdits(clip && clip.sounds);
     for (const id of Object.keys(assets)) if (!used.has(id)) {
       delete assets[id];
@@ -233,8 +236,8 @@ export function installEntityEditor({
   const LANG = ['English', 'French', 'German', 'Spanish', 'Italian'];
   const LANG_CODE = { eng: 'English', fre: 'French', fra: 'French', ger: 'German', deu: 'German', spa: 'Spanish', ita: 'Italian' };
   const BELTS = ['Yellow', 'Green', 'Blue', 'Red', 'Black'];
-  const MISSION_TYPES = { 1: 'Beat the clock', 2: 'Beat the highscore', 3: 'Hunt the enemies', 4: 'Find the red coinage' };
-  const MISSION_GOAL_HINT = { 1: 'time to beat · seconds', 2: 'score to beat', 3: 'enemies to defeat', 4: 'red coins to find' };
+  const MISSION_TYPES = { 1: 'Beat the clock', 2: 'Beat the highscore', 3: 'Hunt the enemies', 4: 'Find the red coinage', 7: 'Disabled' };
+  const MISSION_GOAL_HINT = { 1: 'time to beat · seconds', 2: 'score to beat', 3: 'enemies to defeat', 4: 'red coins to find', 7: 'disabled-slot placeholder · unused' };
 
   const musicCueKey = value => String(value || '').toLowerCase().replace(/[^a-z0-9]/g, '');
   function dataContext(w) {
@@ -274,15 +277,16 @@ export function installEntityEditor({
     const m = /_([a-z]{3})_/i.exec(name || '');
     return m && LANG_CODE[m[1].toLowerCase()] || LANG[index] || ('Language ' + (index + 1));
   }
-  function localisedTable(ctx, baseOff) {
-    const S = ctx && ctx.S, U = S && S.U;
+  function localisedTable(ctx, baseOff, options = {}) {
+    const S = ctx && ctx.S, U = S && S.U, allowEmptyText = !!options.allowEmptyText;
     if (!S || !Number.isInteger(baseOff) || baseOff < 0 || baseOff + 5 * 8 > S.A.length) return null;
     const entries = [];
     for (let i = 0; i < 5; i++) {
-      const textSlot = baseOff + i * 8;
-      if (!S.w.rel.has(textSlot)) return null;
-      const textOff = U(textSlot), text = readText(S, textOff);
-      if (text === null || !text.trim()) return null;
+      const textSlot = baseOff + i * 8, textLinked = S.w.rel.has(textSlot), textOff = U(textSlot);
+      let text = null;
+      if (textLinked) text = readText(S, textOff);
+      else if (allowEmptyText && textOff === 0) text = '';
+      if (text === null || (!allowEmptyText && !text.trim())) return null;
       const audioField = textSlot + 4, audioHandle = U(audioField);
       let audioOff = null, audioBankOff = null, audioName = null, audioKind = null;
       if (audioHandle) {
@@ -293,9 +297,54 @@ export function installEntityEditor({
         if (!b || !bi || !['WAVE', 'WAVS'].includes(bi.kind)) return null;
         audioOff = audioHandle; audioName = b.name; audioKind = bi.kind;
       }
-      entries.push({ index: i, lang: languageFor(audioName, i), textSlot, textOff, text, audioSlot: audioHandle ? audioField : null, audioOff, audioBankOff, audioName, audioKind });
+      entries.push({ index: i, lang: languageFor(audioName, i), textSlot, textOff, text, allowEmptyPointer: !textLinked && textOff === 0, audioSlot: audioHandle ? audioField : null, audioOff, audioBankOff, audioName, audioKind });
     }
     return entries.length === 5 ? entries : null;
+  }
+  function missionRegisterValue(R, k) {
+    const H = R && (R.add || R.m), regs = H && H.regs || {}, params = R && R.e && R.e.params || [];
+    return regs[k] === undefined ? ((params[k] && params[k].v) >>> 0) : (regs[k] >>> 0);
+  }
+  function missionScoreState(R) {
+    if (!R || !R.e || R.e.n !== 'Sensei_MissionSelect') return { active: false, conflict: false };
+    const first = missionRegisterValue(R, 3) === 2, second = missionRegisterValue(R, 6) === 2;
+    const firstValue = missionRegisterValue(R, 4), secondValue = missionRegisterValue(R, 7);
+    return { active: first || second, first, second, conflict: first && second && firstValue !== secondValue,
+      goalReg: first && !second ? 4 : second && !first ? 7 : (first && second && firstValue === secondValue ? 4 : null),
+      value: first && !second ? firstValue : second && !first ? secondValue : (first && second && firstValue === secondValue ? firstValue : null) };
+  }
+  function formatMissionScore(value, languageIndex) {
+    const n = Math.max(0, Math.floor(Number(value) || 0));
+    const separator = languageIndex === 0 ? ',' : (languageIndex === 3 || languageIndex === 4 ? '.' : ' ');
+    const formatted = String(n).replace(/\B(?=(\d{3})+(?!\d))/g, separator);
+    return (languageIndex === 2 ? '' : ' ') + formatted;
+  }
+  function syncMissionScoreText(R) {
+    const state = missionScoreState(R);
+    if (!state.active || state.conflict || state.goalReg == null) return state;
+    const source = R.add ? R.add.from : { w: R.w, i: R.e.i };
+    const ctx = source && dataContext(source.w), sourceInst = ctx && ctx.S.w.instances[source.i];
+    if (!ctx || !sourceInst) return state;
+    const regSlot = sourceInst.init + 4 * 9;
+    if (!ctx.S.w.rel.has(regSlot)) return state;
+    const tableOff = ctx.S.U(regSlot), S = ctx.S;
+    if (!Number.isInteger(tableOff) || tableOff < 1 || tableOff + 40 > S.A.length) return state;
+    // The mission score label is a five-language table of 8-byte text/audio
+    // records. Only text pointers are replaced; any existing audio links stay intact.
+    const desired = [];
+    for (let i = 0; i < 5; i++) {
+      const slot = tableOff + i * 8, textPointer = S.U(slot);
+      if ((!S.w.rel.has(slot) && textPointer !== 0) || (S.w.rel.has(slot) && readText(S, textPointer) === null)) return state;
+      desired.push({ slot, value: formatMissionScore(state.value, i), current: S.w.rel.has(slot) ? readText(S, textPointer) : '' });
+    }
+    const changes = desired.filter(item => item.current !== item.value);
+    if (!changes.length) return state;
+    const H = R.add || R.m; H.texts = H.texts || {};
+    for (const item of changes) {
+      H.texts[item.slot] = { owner: tableOff, slot: item.slot, ownerKind: 'data', allowEmptyPointer: true, value: item.value };
+    }
+    summary();
+    return state;
   }
   function floatFromBits(v) { const b = new ArrayBuffer(4), d = new DataView(b); d.setUint32(0, v >>> 0, true); return d.getFloat32(0, true); }
   function floatToBits(v) { const b = new ArrayBuffer(4), d = new DataView(b); d.setFloat32(0, +v, true); return d.getUint32(0, true); }
@@ -352,7 +401,7 @@ export function installEntityEditor({
     const P = WS(w);
     if (e.added) return { e, w, add: P.adds[e.added - 1] };
     const m = P.mods[e.i] || (P.mods[e.i] = { d: [0, 0, 0], dy: 0, dp: 0, dr: 0, regs: {}, texts: {}, sounds: {} });
-    return { e, w, m };
+    return { e, w, m, classClone: m.classClone || null, classAlias: m.classAlias || null };
   }
 
   function redo(R) {
@@ -412,10 +461,11 @@ export function installEntityEditor({
   }
   function setReg(R, k, v) {
     const H = R.add || R.m; H.regs = H.regs || {}; H.regs[k] = v >>> 0;
+    if (R.e.n === 'Sensei_MissionSelect' && [3, 4, 6, 7].includes(+k)) syncMissionScoreText(R);
     redo(R);
   }
-  function setText(R, owner, slot, value, ownerKind = 'data') {
-    const H = R.add || R.m; H.texts = H.texts || {}; H.texts[slot] = { owner, slot, ownerKind, value: String(value) };
+  function setText(R, owner, slot, value, ownerKind = 'data', allowEmptyPointer = false) {
+    const H = R.add || R.m; H.texts = H.texts || {}; H.texts[slot] = { owner, slot, ownerKind, allowEmptyPointer: !!allowEmptyPointer, value: String(value) };
     summary();
   }
   function resetText(R, slot) { const H = R.add || R.m; if (H.texts) delete H.texts[slot]; redo(R); }
@@ -531,38 +581,48 @@ export function installEntityEditor({
     if ((source.kind === 'ri32' || source.kind === 'ri8') && type === 'i') return { kind: 'int', value: Number(value) };
     return null;
   }
-  function scriptCurrentLiteralValue(w, arg, cache) {
+  function scriptValueFromLiteralToken(source, type, token, fallback) {
+    if (source && source.relocated) { const match = /^&A\[(0x[\da-f]+|\d+)\]$/i.exec(token || ''); return match ? Number(match[1]) : fallback; }
+    if (source && source.kind === 'rf8') { const number = Number(token); return Number.isFinite(number) ? number : fallback; }
+    const raw = Number(token); if (!Number.isFinite(raw)) return fallback;
+    if (type === 'f') return floatFromBits(raw >>> 0);
+    return source && source.kind === 'ri8' ? Math.trunc(raw) : (raw >>> 0);
+  }
+  function scriptOverrideKey(w, source) {
+    const block = scriptSourceBlock(w, source);
+    return block.p + ':' + block.index;
+  }
+  function scriptCurrentLiteralValue(w, arg, cache, classClone = null) {
     const source = arg && arg.source; if (!source || !w) return arg && arg.value;
     const g = getWad(w); if (!g || !g.A || !g.B) return arg.value;
     try {
       if (!cache.context) cache.context = IA.wadCtx(g.A, g.B);
       const c = cache.context, found = IA.blockOf(c, source.off); if (!found) return arg.value;
-      const [p, n] = found, saved = getProject().scripts && getProject().scripts[w] && getProject().scripts[w].blocks && getProject().scripts[w].blocks[scriptHex(p)];
+      const [p, n] = found, decoded = IA.decodeBlock(g.A, p, n, c.rel);
+      if (decoded.errs.length) return arg.value;
+      const index = decoded.ins.findIndex(ins => ins.off === source.off);
+      if (index < 0) return arg.value;
+      const cloneToken = classClone && classClone.paramOverrides && classClone.paramOverrides[p + ':' + index];
+      if (cloneToken !== undefined) return scriptValueFromLiteralToken(source, arg.type, cloneToken, arg.value);
+      const saved = getProject().scripts && getProject().scripts[w] && getProject().scripts[w].blocks && getProject().scripts[w].blocks[scriptHex(p)];
       if (saved === undefined) return arg.value;
       let block = cache.blocks.get(p);
       if (!block) {
-        const decoded = IA.decodeBlock(g.A, p, n, c.rel), indexByOff = new Map(decoded.ins.map((ins, i) => [ins.off, i]));
         const assembled = IA.assembleBlock(saved), parsed = IA.parseBlockText(saved), items = parsed.items.filter(x => x.ln);
-        block = { indexByOff, assembled, items, originalCount: decoded.ins.length }; cache.blocks.set(p, block);
+        block = { assembled, items, originalCount: decoded.ins.length }; cache.blocks.set(p, block);
       }
-      const index = block.indexByOff.get(source.off);
-      if (index === undefined || index >= block.items.length || block.assembled.insnOffs[index] !== source.off) return arg.value;
-      const token = block.items[index].ln.ops[1];
-      if (source.relocated) { const match = /^&A\[(0x[\da-f]+|\d+)\]$/i.exec(token || ''); return match ? Number(match[1]) : arg.value; }
-      if (source.kind === 'rf8') { const number = Number(token); return Number.isFinite(number) ? number : arg.value; }
-      const raw = Number(token); if (!Number.isFinite(raw)) return arg.value;
-      if (arg.type === 'f') return floatFromBits(raw >>> 0);
-      return source.kind === 'ri8' ? Math.trunc(raw) : (raw >>> 0);
+      if (index >= block.items.length || block.assembled.insnOffs[index] !== source.off) return arg.value;
+      return scriptValueFromLiteralToken(source, arg.type, block.items[index].ln.ops[1], arg.value);
     } catch (_) { return arg.value; }
   }
-  function scriptParameterRows(R, SI) {
+  function scriptParameterRows(R, SI, autoOpen = false) {
     const calls = SI && SI.c && Array.isArray(SI.c.parameters) ? SI.c.parameters : [];
     if (!calls.length) return '';
     const w = scriptSourceWad(R, SI), ctx = dataContext(w), sounds = ctx ? ctx.sounds : [], models = scriptModelsFor(w), valueCache = { context: null, blocks: new Map() };
     let editableCount = 0;
     const panels = [];
     for (const call of calls) {
-      const args = call.args || [], currentArgs = args.map(a => ({ ...a, value: scriptCurrentLiteralValue(w, a, valueCache) })), controls = [], modelKind = SCRIPT_MODEL_NATIVES[call.native];
+      const args = call.args || [], currentArgs = args.map(a => ({ ...a, value: scriptCurrentLiteralValue(w, a, valueCache, R.classClone) })), controls = [], modelKind = SCRIPT_MODEL_NATIVES[call.native];
       const used = new Set();
       const directPointer = arg => arg && arg.valueKind === 'p' && arg.source && arg.source.kind === 'ri32' && arg.source.relocated && Number.isInteger(arg.value);
       if ((call.native === 'Color_PackRGB' || call.native === 'Strat_SetColor') && args.length >= 3 && currentArgs.slice(0, 3).every(a => a && a.valueKind === 'i' && scriptLiteralInfo(a.source, 'i', a.value))) {
@@ -588,9 +648,25 @@ export function installEntityEditor({
         used.add(0); editableCount++;
       }
       if (SCRIPT_SOUND_NATIVES.has(call.native) && directPointer(currentArgs[0])) {
-        const current = currentArgs[0].value, found = sounds.some(x => x.off === current);
-        const opts = (found ? '' : '<option value="' + current + '" selected>current ' + scriptHex(current) + ' · unresolved sound</option>') + sounds.map(x => '<option value="' + x.off + '" data-bank-off="' + x.bankOff + '"' + (x.off === current ? ' selected' : '') + '>' + scriptAttr(x.name) + ' · ' + x.kind + '</option>').join('');
-        controls.push('<div class=reglink><span class=h>sound</span> <select data-script-param="' + call.call + ':0" data-script-param-kind="sound" style="max-width:240px">' + opts + '</select> <button type=button data-sound-preview data-script-sound-preview="1" data-sound-wad="' + scriptAttr(w) + '" data-sound-bank-off="' + ((sounds.find(x => x.off === current) || {}).bankOff ?? '') + '" title="Preview sound"' + (!sounds.some(x => x.off === current) ? ' disabled' : '') + '>▶</button></div>');
+        const sourceOff = currentArgs[0].source.off, current = currentArgs[0].value;
+        const script = (getProject().scripts || {})[w] || {};
+        const cloneKey = R.classClone ? scriptOverrideKey(w, currentArgs[0].source) : '';
+        const scriptSound = R.classClone && R.classClone.soundOverrides && R.classClone.soundOverrides[cloneKey]
+          || (script.sounds || {})[String(sourceOff)];
+        const selectedCustomId = scriptSound && scriptSound.customId ? String(scriptSound.customId) : '';
+        const selected = selectedCustomId ? 'custom:' + selectedCustomId : String(current);
+        const found = sounds.some(x => String(x.off) === selected);
+        const choices = sounds.map(x => '<option value="' + x.off + '" data-bank-off="' + x.bankOff + '"' + (String(x.off) === selected ? ' selected' : '') + '>' + scriptAttr(x.name) + ' · ' + x.kind + '</option>').join('');
+        const assets = Object.entries(getProject().audioAssets || {}).filter(([, a]) => a && ['WAVE','WAVS'].includes(a.kind)).sort((a, b) => String(a[1].name).localeCompare(String(b[1].name)));
+        const selectedAsset = selectedCustomId && (getProject().audioAssets || {})[selectedCustomId];
+        if (selectedCustomId && !assets.some(([id]) => id === selectedCustomId)) assets.unshift([selectedCustomId, selectedAsset || { name: 'missing custom audio', kind: scriptSound.kind || 'WAVE' }]);
+        const assetOptions = assets.map(([id, a]) => '<option value="custom:' + scriptAttr(id) + '"' + (selected === 'custom:' + id ? ' selected' : '') + '>' + scriptAttr('★ ' + (a.name || a.bankName || id) + ' · imported ' + (a.kind || '')) + '</option>').join('');
+        const unresolved = !selectedCustomId && !found ? '<option value="' + current + '" selected>current ' + scriptHex(current) + ' · unresolved sound</option>' : '';
+        const selectedChoice = sounds.find(x => String(x.off) === selected), importKind = selectedAsset ? selectedAsset.kind : (selectedChoice && selectedChoice.kind) || '';
+        const canImport = ['WAVE','WAVS'].includes(importKind);
+        const preview = '<button type=button data-sound-preview data-script-sound-preview="1" data-sound-wad="' + scriptAttr(w) + '" data-sound-bank-off="' + (selectedChoice && selectedChoice.bankOff != null ? selectedChoice.bankOff : '') + '" data-sound-custom-id="' + scriptAttr(selectedCustomId) + '" title="Preview sound"' + ((!selectedCustomId && !selectedChoice) || (selectedCustomId && !selectedAsset) ? ' disabled' : '') + '>▶</button>';
+        const importer = '<button type=button data-script-sound-import data-script-sound-source="' + sourceOff + '" data-script-sound-wad="' + scriptAttr(w) + '" data-script-sound-kind="' + scriptAttr(importKind) + '"' + (!canImport ? ' disabled title="Select a resolved WAVE/WAVS sound first to choose its storage type"' : '') + '>import audio…</button><input type=file accept="audio/*,.wav" data-script-sound-import-file data-script-sound-source="' + sourceOff + '" data-script-sound-wad="' + scriptAttr(w) + '" data-script-sound-kind="' + scriptAttr(importKind) + '" style="display:none">';
+        controls.push('<div class=reglink><span class=h>sound</span> <select data-script-param="' + call.call + ':0" data-script-param-source="' + sourceOff + '" data-script-param-kind="sound" style="max-width:240px">' + unresolved + choices + assetOptions + '</select> ' + preview + ' ' + importer + '<div class=h>local sound or imported project audio · ' + (canImport ? importKind : 'choose a resolved WAVE/WAVS sound to import') + '</div></div>');
         used.add(0); editableCount++;
       }
       for (const arg of currentArgs) {
@@ -615,7 +691,7 @@ export function installEntityEditor({
       }
     }
     if (!panels.length) return '';
-    return '<details class=scriptparams><summary>script parameters · ' + editableCount + ' editable literal(s)</summary><div class=h>These controls edit literal constants in this class script and therefore affect every instance using it. Values calculated at runtime or supplied by registers remain in the bytecode editor.</div>' + panels.join('') + '</details>';
+    return '<details class=scriptparams' + (autoOpen ? ' open' : '') + '><summary>script parameters · ' + editableCount + ' editable literal(s)</summary><div class=h>These controls edit literal constants in this class script and therefore affect every instance using it in the selected level, including instances spawned by other scripts. If the same variant exists in multiple levels, choose the source level above and edit each level separately. Values calculated at runtime or supplied by registers remain in the bytecode editor.</div>' + panels.join('') + '</details>';
   }
   function scriptSourceBlock(w, source) {
     const g = getWad(w); if (!g || !g.A || !g.B) throw new Error('The script source volume ' + w + ' is not loaded');
@@ -660,6 +736,23 @@ export function installEntityEditor({
   }
   function applyScriptParameterEdits(R, SI, requested) {
     const w = scriptSourceWad(R, SI); if (!w) throw new Error('Could not resolve the source volume for this script');
+    if (R.classClone) {
+      R.classClone.paramOverrides = R.classClone.paramOverrides || {};
+      for (const item of requested) {
+        const { source, type, kind, value, call, argIndex } = item;
+        if (!source || (kind === 'pointer' ? !source.relocated : source.relocated)) throw new Error('This parameter is not a direct editable literal');
+        const block = scriptSourceBlock(w, source), key = block.p + ':' + block.index;
+        const expected = source.kind === 'rf8' ? 'fmov' : 'mov';
+        if (block.item.ln.mn !== expected || block.item.ln.ops.length !== 2) throw new Error('The source instruction is not a supported literal load');
+        R.classClone.paramOverrides[key] = scriptLiteralToken(source, type, kind, value);
+        if (R.classClone.soundOverrides) delete R.classClone.soundOverrides[key];
+      }
+      for (const item of requested) {
+        const arg = item.call.args.find(x => x.index === item.argIndex);
+        if (arg) arg.value = item.kind === 'pointer' ? Number(item.value) : item.kind === 'float' ? Number(item.value) : item.kind === 'angle' ? angleToBits(item.value) : item.kind === 'bool' ? (item.value ? 1 : 0) : Number(item.value);
+      }
+      return 'saved ' + requested.length + ' script literal edit(s) to this unique class copy';
+    }
     const blocks = new Map();
     for (const item of requested) {
       const { source, type, kind, value, call, argIndex } = item;
@@ -696,6 +789,142 @@ export function installEntityEditor({
     return 'saved ' + requested.length + ' script literal edit(s) to the project';
   }
 
+  // Script-tab selection can refer to a class variant with no placed instance.
+  // Keep its source level explicit so literal edits are written to the correct LCS.
+  let scriptParamLevel = '', scriptParamVariant = '';
+
+  function bindScriptParameterInputs(S, R, SI) {
+    S.querySelectorAll('[data-script-param]').forEach(i => i.onchange = () => {
+      const [callOff, argIndex] = String(i.dataset.scriptParam || '').split(':').map(Number);
+      const call = SI && SI.c && (SI.c.parameters || []).find(x => x.call === callOff), arg = call && call.args.find(x => x.index === argIndex);
+      if (!arg) return;
+      const uiKind = i.dataset.scriptParamKind || 'int';
+      try {
+        if (uiKind === 'sound' && String(i.value).startsWith('custom:')) {
+          const customId = String(i.value).slice(7), asset = (getProject().audioAssets || {})[customId];
+          if (!asset || !['WAVE', 'WAVS'].includes(asset.kind)) throw new Error('the selected imported sound is missing or has an unsupported bank type');
+          const w = scriptSourceWad(R, SI), project = getProject();
+          if (R.classClone) {
+            const key = scriptOverrideKey(w, arg.source);
+            R.classClone.soundOverrides = R.classClone.soundOverrides || {};
+            R.classClone.soundOverrides[key] = { customId, kind: asset.kind };
+            if (R.classClone.paramOverrides) delete R.classClone.paramOverrides[key];
+          } else {
+            project.scripts = project.scripts || {};
+            const script = project.scripts[w] = project.scripts[w] || { blocks: {} }; script.sounds = script.sounds || {};
+            script.sounds[String(arg.source.off)] = { customId, kind: asset.kind };
+          }
+          pruneUnusedAudioAssets(); update();
+          if (Viewer.$('ed_sum')) Viewer.$('ed_sum').textContent = 'selected imported sound ' + asset.name + ' for ' + call.native + '. Save the project and build the paired .vol/.avl to apply it.';
+          return;
+        }
+        if (uiKind === 'sound') {
+          if (R.classClone) {
+            const key = scriptOverrideKey(scriptSourceWad(R, SI), arg.source);
+            if (R.classClone.soundOverrides) delete R.classClone.soundOverrides[key];
+          } else {
+            const w = scriptSourceWad(R, SI), script = getProject().scripts && getProject().scripts[w];
+            if (script && script.sounds) { delete script.sounds[String(arg.source.off)]; if (!Object.keys(script.sounds).length) delete script.sounds; }
+          }
+          pruneUnusedAudioAssets();
+        }
+        const kind = uiKind === 'sound' ? 'pointer' : uiKind;
+        const value = uiKind === 'bool' ? !!i.checked : Number(i.value);
+        const message = applyScriptParameterEdits(R, SI, [{ source: arg.source, type: arg.type, kind, value, call, argIndex }]);
+        update(); if (Viewer.$('ed_sum')) Viewer.$('ed_sum').textContent = message + '. Save the project to keep it; Build patched .vol to apply it.';
+      } catch (error) { if (Viewer.$('ed_sum')) Viewer.$('ed_sum').textContent = 'script parameter edit failed: ' + (error && error.message || error); }
+    });
+    S.querySelectorAll('input[data-script-rgb]').forEach(i => i.onchange = () => {
+      const callOff = Number(i.dataset.scriptRgb), call = SI && SI.c && (SI.c.parameters || []).find(x => x.call === callOff);
+      if (!call || !/^#[0-9a-f]{6}$/i.test(i.value)) return;
+      const rgb = [1, 3, 5].map(n => parseInt(i.value.slice(n, n + 2), 16));
+      try {
+        const requested = rgb.map((value, argIndex) => ({ source: call.args[argIndex].source, type: call.args[argIndex].type, kind: 'rgb', value, call, argIndex }));
+        const message = applyScriptParameterEdits(R, SI, requested);
+        update(); if (Viewer.$('ed_sum')) Viewer.$('ed_sum').textContent = message + '. Save the project to keep it; Build patched .vol to apply it.';
+      } catch (error) { if (Viewer.$('ed_sum')) Viewer.$('ed_sum').textContent = 'RGB edit failed: ' + (error && error.message || error); }
+    });
+    S.querySelectorAll('button[data-script-sound-preview]').forEach(b => b.onclick = event => {
+      if (event) { event.preventDefault && event.preventDefault(); event.stopPropagation && event.stopPropagation(); }
+      return togglePreview(b);
+    });
+    S.querySelectorAll('button[data-script-sound-import]').forEach(b => b.onclick = () => {
+      const input = b.parentNode && b.parentNode.querySelector ? b.parentNode.querySelector('input[data-script-sound-import-file]') : null;
+      if (input && !b.disabled) input.click();
+    });
+    S.querySelectorAll('input[data-script-sound-import-file]').forEach(input => input.onchange = async () => {
+      const file = input.files && input.files[0]; if (!file) return;
+      try {
+        const kind = input.dataset.scriptSoundKind;
+        if (!['WAVE', 'WAVS'].includes(kind)) throw new Error('select a resolved WAVE/WAVS sound first so its storage type can be retained');
+        const asset = await importCustomAudio(file, kind);
+        const project = getProject(); project.audioAssets = project.audioAssets || {}; project.audioAssets[asset.id] = asset;
+        const w = input.dataset.scriptSoundWad, sourceOff = Number(input.dataset.scriptSoundSource);
+        if (!w || !Number.isInteger(sourceOff) || sourceOff < 0) throw new Error('script sound source is no longer available');
+        project.scripts = project.scripts || {};
+        if (R.classClone) {
+          const arg = (SI && SI.c && SI.c.parameters || []).flatMap(call => call.args || []).find(candidate => candidate.source && candidate.source.off === sourceOff);
+          if (!arg) throw new Error('script sound parameter is no longer present');
+          const key = scriptOverrideKey(w, arg.source);
+          R.classClone.soundOverrides = R.classClone.soundOverrides || {};
+          R.classClone.soundOverrides[key] = { customId: asset.id, kind: asset.kind };
+          if (R.classClone.paramOverrides) delete R.classClone.paramOverrides[key];
+        } else {
+          project.scripts = project.scripts || {};
+          const script = project.scripts[w] = project.scripts[w] || { blocks: {} }; script.sounds = script.sounds || {};
+          script.sounds[String(sourceOff)] = { customId: asset.id, kind: asset.kind };
+        }
+        update();
+        if (Viewer.$('ed_sum')) Viewer.$('ed_sum').textContent = 'imported ' + asset.name + ' as ' + asset.kind + ' · ' + asset.sampleRate + ' Hz · ' + asset.channels + ' channel(s) · ' + (asset.samples / asset.sampleRate).toFixed(2) + ' s. Save the project and build the paired .vol/.avl to apply the script sound.';
+      } catch (error) {
+        if (Viewer.$('ed_sum')) Viewer.$('ed_sum').textContent = 'script audio import failed: ' + (error && error.message || error);
+      } finally { input.value = ''; }
+    });
+  }
+
+  function renderScriptSelection(S) {
+    const index = Viewer.scrIx, name = Viewer.scrSel;
+    const group = index && index.by && index.by[name];
+    const variant = group && group.vars && group.vars[Viewer.scrVar];
+    const c = variant && Viewer.SCR && Viewer.SCR.classes && Viewer.SCR.classes[variant.k];
+    if (!group || !variant || !c) {
+      S.innerHTML = '<b>Script parameters</b><div class=h>Select a script class in the Scripts panel to edit its direct literal parameters here.</div>';
+      return;
+    }
+
+    const variantId = group.name + '|' + variant.k;
+    if (scriptParamVariant !== variantId) { scriptParamVariant = variantId; scriptParamLevel = ''; }
+    const sources = (variant.levels || []).map(level => ({ level, w: wadOf(level) }))
+      .filter(x => x.w && getWad(x.w));
+    const selected = sources.find(x => x.level === scriptParamLevel)
+      || sources.find(x => x.level === Viewer.$('ed_lv').value)
+      || sources[0];
+    const tags = (c.tags || []).map(t => '<span class=tag>' + Viewer.esc(t) + '</span>').join('');
+    const incoming = index.rev && index.rev[group.name];
+    const spawnedOnly = !(variant.inst && variant.inst.length) && !!(incoming && incoming.size);
+    let h = '<b style="color:' + Viewer.col(group.name) + '">' + Viewer.esc(group.name) + '</b> <span class=h>script class parameters' + (spawnedOnly ? ' · spawned only' : '') + '</span><div>' + tags + '</div>';
+    h += '<div class=h>Direct literal edits affect every instance of this exact class variant in the selected source level, including objects created by Strat_Spawn. Script classes with different variants in other levels must be edited separately.</div>';
+    if (!sources.length) {
+      h += '<p class=h>No source LCS for this script variant is currently loaded. Open the volume containing one of: ' + Viewer.esc((variant.levels || []).join(', ') || 'unknown') + '.</p>';
+      S.innerHTML = h;
+      return;
+    }
+
+    scriptParamLevel = selected.level;
+    if (sources.length > 1) {
+      h += '<div class=reglink><span class=h>edit source level</span> <select id=ed_script_param_level style="max-width:190px">' + sources.map(x => '<option value="' + Viewer.esc(x.level) + '"' + (x.level === selected.level ? ' selected' : '') + '>' + Viewer.esc(x.level) + ' · ' + Viewer.esc(x.w) + '</option>').join('') + '</select></div>';
+    } else h += '<div class=h>Source: ' + Viewer.esc(selected.w) + '</div>';
+
+    const SI = { c, w: selected.w };
+    const R = { w: selected.w, e: { n: group.name, i: -1, L: selected.level, params: [] } };
+    const params = scriptParameterRows(R, SI, true);
+    h += params || '<p class=h>No directly editable literal parameters were found for this class. Runtime-calculated values and register-supplied arguments can be inspected in the Scripts panel and edited in the bytecode editor when appropriate.</p>';
+    S.innerHTML = h;
+    const levelSelect = Viewer.$('ed_script_param_level');
+    if (levelSelect) levelSelect.onchange = () => { scriptParamLevel = levelSelect.value; update(); };
+    bindScriptParameterInputs(S, R, SI);
+  }
+
   function update() {
     stopPreview();
     pruneUnusedAudioAssets();
@@ -706,6 +935,10 @@ export function installEntityEditor({
     lv.innerHTML = Viewer.D.filter(l => wadOf(l.id)).map(l => '<option>' + l.id + '</option>').join('');
     if (cur) lv.value = cur;
     else if (Viewer.sel && wadOf(Viewer.sel.L)) lv.value = Viewer.sel.L;
+    if (Viewer.tab === 'scr') {
+      renderScriptSelection(S);
+      return;
+    }
     if (!R) {
       S.innerHTML = '<span class=h>click an entity to edit it</span>';
       triggerEditor.render(S, null, null);
@@ -750,14 +983,19 @@ export function installEntityEditor({
     const source = R.add ? R.add.from : { w: R.w, i: e.i };
     const ctx = source && dataContext(source.w);
     const sourceInst = ctx && ctx.S.w.instances[source.i];
-    const H = R.add || R.m, textEdits = H.texts || {}, soundEdits = H.sounds || {};
+    const H = R.add || R.m, textEdits = H.texts || (H.texts = {}), soundEdits = H.sounds || (H.sounds = {});
     const linkedTables = new Map(), directStrings = new Map(), audioLinks = new Map(), musicBankLinks = new Map();
     if (ctx && sourceInst) for (let k = 0; k < e.params.length; k++) {
       const slot = sourceInst.init + 4 * k;
       if (!ctx.S.w.rel.has(slot)) continue;
-      const ptr = ctx.S.U(slot), table = localisedTable(ctx, ptr);
-      if (table) linkedTables.set(k, { owner: ptr, entries: table });
-      else if (e.n === 'MusicPlayerBank' && k === 0) {
+      const ptr = ctx.S.U(slot), isMissionScore = e.n === 'Sensei_MissionSelect' && k === 9, table = localisedTable(ctx, ptr, { allowEmptyText: isMissionScore });
+      if (table) {
+        linkedTables.set(k, { owner: ptr, entries: table, missionScore: isMissionScore });
+        if (isMissionScore && missionScoreState(R).active) {
+          const hasSavedScoreText = table.some(item => Object.prototype.hasOwnProperty.call(textEdits, item.textSlot));
+          if (!hasSavedScoreText) syncMissionScoreText(R);
+        }
+      } else if (e.n === 'MusicPlayerBank' && k === 0) {
         const bank = (ctx.musicBanks || []).find(x => x.off === ptr);
         if (bank) musicBankLinks.set(k, bank);
       } else if (ctx.S.res.get(ptr) === 0x115 && ctx.S.w.rel.has(ptr)) {
@@ -771,9 +1009,9 @@ export function installEntityEditor({
       }
     }
     const musicCues = e.n === 'MusicStart' ? musicCuesFor(R.w) : null;
-    const textControl = (owner, slot, value, key) => {
+    const textControl = (owner, slot, value, key, allowEmptyPointer = false) => {
       const edit = textEdits[slot], current = edit && typeof edit === 'object' ? edit.value : (edit === undefined ? value : edit);
-      return '<div class=regdata-row><label>' + Viewer.esc(key) + '</label><textarea rows=2 data-text-slot="' + slot + '" data-text-owner="' + owner + '">' + Viewer.esc(current == null ? '' : current) + '</textarea>'
+      return '<div class=regdata-row><label>' + Viewer.esc(key) + '</label><textarea rows=2 data-text-slot="' + slot + '" data-text-owner="' + owner + '"' + (allowEmptyPointer ? ' data-text-allow-empty="1"' : '') + '>' + Viewer.esc(current == null ? '' : current) + '</textarea>'
         + (edit !== undefined ? ' <button data-text-reset="' + slot + '">reset</button>' : '') + '</div>';
     };
     const soundControl = (owner, slot, currentOff, kind, key, ownerKind = 'data') => {
@@ -794,7 +1032,7 @@ export function installEntityEditor({
         + (edit !== undefined ? ' <button data-sound-reset="' + slot + '">reset</button>' : '') + '<div class=h>' + Viewer.esc(kind + ' bank · select, import or play to preview') + '</div></div>';
     };
     const dataRegisterHtml = (k, meta) => '<details class=regdata><summary>↗ linked text/audio data · 5 languages</summary>' + meta.entries.map(item => {
-      const text = textControl(meta.owner, item.textSlot, item.text, item.lang + ' text');
+      const text = textControl(meta.owner, item.textSlot, item.text, item.lang + ' text', !!item.allowEmptyPointer);
       const audio = item.audioSlot == null ? '<div class=regdata-row><label>' + Viewer.esc(item.lang + ' audio') + '</label><span class=h>no audio pointer</span></div>' : soundControl(meta.owner, item.audioSlot, item.audioOff, item.audioKind, item.lang + ' audio');
       return '<div class=regdata-lang><b>' + Viewer.esc(item.lang) + '</b>' + text + audio + '</div>';
     }).join('') + '</details>';
@@ -820,7 +1058,7 @@ export function installEntityEditor({
           const targetIndex = sourceLink && !hasRegOverride ? sourceLink[1] : rawTargetIndex;
           target = Viewer.all.find(o => o.L === Viewer.sel.L && o.i === targetIndex) || null;
         }
-        if (target) targetText = '→ #' + target.i + ' ' + target.n;
+        if (target) targetText = '→ #' + target.i + ' ' + (target.displayName || target.n);
         else if (addedLink) targetText = '→ linked copied enemy';
         else if (sourceLink || hasRegOverride || isManualLink) targetText = '→ target #' + (sourceLink && !hasRegOverride ? sourceLink[1] : rawTargetIndex);
         const on = linkPick && linkPick.L === Viewer.sel.L && linkPick.i === e.i && linkPick.k == k;
@@ -835,7 +1073,13 @@ export function installEntityEditor({
       }
       if (linkedTables.has(k)) {
         const meta = linkedTables.get(k);
-        return '<div class=reglink>r' + k + ' <span class=h>↗ ' + (meta.entries.some(x => x.audioOff != null) ? 'localised dialogue / audio' : 'localised text') + ' table</span></div>' + dataRegisterHtml(k, meta);
+        const missionState = meta.missionScore ? missionScoreState(R) : null;
+        const missionHint = !meta.missionScore ? '' : (missionState.conflict
+          ? '<div class=h style="color:#f88">Both replay slots are set to different high-score targets, but this object has only one R9 display string. Use one high-score slot per object (other mission-select objects in this level can also use highscore).</div>'
+          : missionState.goalReg != null
+            ? '<div class=h>High-score display text is automatically generated from R' + missionState.goalReg + ' in all five languages. Other mission-select objects have independent text resources.</div>'
+            : '<div class=h>When either replay slot is set to Beat the highscore, R9 is automatically populated from its goal value in all five languages.</div>');
+        return '<div class=reglink>r' + k + ' <span class=h>↗ ' + (meta.entries.some(x => x.audioOff != null) ? 'localised dialogue / audio' : 'localised text') + ' table</span></div>' + dataRegisterHtml(k, meta) + missionHint;
       }
       if (directStrings.has(k)) {
         const d = directStrings.get(k), edit = textEdits[d.slot], current = edit && typeof edit === 'object' ? edit.value : (edit === undefined ? d.text : edit);
@@ -885,19 +1129,25 @@ export function installEntityEditor({
         return '<div>r' + k + ' <select data-ranx-belt-k="' + k + '">' + unknown + labels + '</select> <span class=h>belt level · 0–4 (yellow to black)</span></div>';
       }
       if (e.n === 'Sensei_MissionSelect' && (k === 3 || k === 6)) {
-        const value = raw >>> 0, options = Object.entries(MISSION_TYPES).map(([v, name]) => '<option value="' + v + '"' + (+v === value ? ' selected' : '') + '>' + v + ' · ' + Viewer.esc(name) + '</option>').join('');
+        const value = raw >>> 0, otherTypeReg = k === 3 ? 6 : 3, otherType = missionRegisterValue(R, otherTypeReg);
+        const options = Object.entries(MISSION_TYPES).map(([v, name]) => {
+          const disabled = +v === 2 && otherType === 2 && value !== 2 ? ' disabled' : '';
+          return '<option value="' + v + '"' + (+v === value ? ' selected' : '') + disabled + '>' + v + ' · ' + Viewer.esc(name) + '</option>';
+        }).join('');
         const unknown = MISSION_TYPES[value] ? '' : '<option value="' + value + '" selected>' + value + ' · unknown mission type</option>';
-        return '<div>r' + k + ' <select data-mission-type-k="' + k + '">' + unknown + options + '</select> <span class=h>mission replay ' + (k === 3 ? '1' : '2') + ' type</span></div>';
+        return '<div>r' + k + ' <select data-mission-type-k="' + k + '">' + unknown + options + '</select> <span class=h>mission replay ' + (k === 3 ? '1' : '2') + ' type</span>' + (otherType === 2 && value !== 2 ? ' <span class=h>highscore is already assigned to the other replay slot</span>' : '') + '</div>';
       }
       if (e.n === 'Sensei_MissionSelect' && (k === 4 || k === 7)) {
         const value = raw >>> 0, typeReg = k - 1, missionType = (H.regs || {})[typeReg] === undefined ? e.params[typeReg]?.v : H.regs[typeReg], hint = MISSION_GOAL_HINT[missionType] || 'mission goal value';
         return '<div>r' + k + ' <input type=number id=ed_r' + k + ' data-k=' + k + ' value=' + value + ' style="width:100px"> <span class=h>' + Viewer.esc(hint) + ' · replay ' + (k === 4 ? '1' : '2') + '</span></div>';
       }
       if ((e.n === 'Sensei_MissionSelect' && (k === 5 || k === 8)) || (e.n === 'Sensei_BossSelect' && k === 1)) {
-        const value = raw >>> 0, options = BELTS.map((name, i) => { const v = i + 1; return '<option value="' + v + '"' + (v === value ? ' selected' : '') + '>' + v + ' · ' + name + ' belt</option>'; }).join('');
-        const unknown = value < 1 || value > 5 ? '<option value="' + value + '" selected>' + value + ' · unknown belt lock</option>' : '';
+        const value = raw >>> 0, missionBelt = e.n === 'Sensei_MissionSelect';
+        const choices = (missionBelt ? [{ value: 0, label: 'No belt requirement' }] : []).concat(BELTS.map((name, i) => ({ value: i + 1, label: name + ' belt' })));
+        const options = choices.map(x => '<option value="' + x.value + '"' + (x.value === value ? ' selected' : '') + '>' + x.value + ' · ' + Viewer.esc(x.label) + '</option>').join('');
+        const unknown = choices.some(x => x.value === value) ? '' : '<option value="' + value + '" selected>' + value + ' · unknown belt lock</option>';
         const label = e.n === 'Sensei_BossSelect' ? 'boss belt lock' : 'mission replay ' + (k === 5 ? '1' : '2') + ' belt lock';
-        return '<div>r' + k + ' <select data-belt-lock-k="' + k + '">' + unknown + options + '</select> <span class=h>' + label + ' · 1–5</span></div>';
+        return '<div>r' + k + ' <select data-belt-lock-k="' + k + '">' + unknown + options + '</select> <span class=h>' + label + (missionBelt ? ' · 0 = no belt requirement, 1–5 = belt lock' : ' · 1–5') + '</span></div>';
       }
       if (e.n === 'Sensei_BossSelect' && k === 0) {
         return '<div>r' + k + ' <input type=number id=ed_r' + k + ' data-k=' + k + ' value=' + (raw >>> 0) + ' style="width:100px"> <span class=h>textbox text ID (numeric lookup; table not resolved)</span></div>';
@@ -921,8 +1171,9 @@ export function installEntityEditor({
       const hint = note ? ' <span class=h>' + Viewer.esc(note) + '</span>' : '';
       return '<div>r' + k + ' ' + (p.s ? '<span class=h>"' + Viewer.esc(p.s) + '"</span>' : '<input type=number id=ed_r' + k + ' data-k=' + k + ' value=' + (raw >>> 0) + ' style="width:100px">') + hint + '</div>';
     }).join('');
-    S.innerHTML = '<b style="color:' + Viewer.col(e.n) + '">' + Viewer.esc(e.n) + '</b> <span class=h>' + Viewer.sel.L + ' #' + e.i + (e.added ? ' (new, copy of #' + R.add.from.i + ')' : '') + '</span><br>X ' + f('ed_x', e.p[0], .5) + ' Y ' + f('ed_y', e.p[1], .5) + ' Z ' + f('ed_z', e.p[2], .5) + '<br>yaw ' + f('ed_w', +(e.r / 4096 * 360).toFixed(1), 5) + '&deg;<br>pitch ' + f('ed_pt', +(((R.add || R.m).dp || 0) / 4096 * 360).toFixed(1), 5) + '&deg; roll ' + f('ed_rl', +(((R.add || R.m).dr || 0) / 4096 * 360).toFixed(1), 5) + '&deg; <span class=h>(change from original)</span><br>step <input type=number id=ed_st value=' + (S.dataset.st || 1) + ' style="width:48px"><br>'
-      + ['-X', '+X', '-Y', '+Y', '-Z', '+Z'].map(t => '<button data-n="' + t + '">' + t + '</button>').join('') + ' <button data-n="L">&#8634;15</button><button data-n="R">&#8635;15</button><br><button id=ed_cp>copy</button> <button id=ed_ps>paste</button> ' + '<button id=ed_del>' + (e.added ? 'delete' : 'remove') + '</button>'
+    const entityDisplayName = e.displayName || e.n;
+    S.innerHTML = '<b style="color:' + Viewer.col(entityDisplayName) + '">' + Viewer.esc(entityDisplayName) + '</b> <span class=h>' + Viewer.sel.L + ' #' + e.i + (e.added ? ' (new, copy of #' + R.add.from.i + ')' : '') + (R.classClone ? ' · unique script class ' + scriptAttr(R.classAlias || R.classClone.alias) : '') + '</span><br>X ' + f('ed_x', e.p[0], .5) + ' Y ' + f('ed_y', e.p[1], .5) + ' Z ' + f('ed_z', e.p[2], .5) + '<br>yaw ' + f('ed_w', +(e.r / 4096 * 360).toFixed(1), 5) + '&deg;<br>pitch ' + f('ed_pt', +(((R.add || R.m).dp || 0) / 4096 * 360).toFixed(1), 5) + '&deg; roll ' + f('ed_rl', +(((R.add || R.m).dr || 0) / 4096 * 360).toFixed(1), 5) + '&deg; <span class=h>(change from original)</span><br>step <input type=number id=ed_st value=' + (S.dataset.st || 1) + ' style="width:48px"><br>'
+      + ['-X', '+X', '-Y', '+Y', '-Z', '+Z'].map(t => '<button data-n="' + t + '">' + t + '</button>').join('') + ' <button data-n="L">&#8634;15</button><button data-n="R">&#8635;15</button><br><button id=ed_cp>copy</button> <button id=ed_ps>paste</button> <button id=ed_dup' + (e.added ? ' disabled title="Duplicate class is available for placed source-level objects, not pasted project instances"' : '') + '>Duplicate class</button> ' + '<button id=ed_del>' + (e.added ? 'delete' : 'remove') + '</button>'
       + '<div class=h>hold G + move mouse to drag on the ground plane; Ctrl+C / Ctrl+V copy and paste at the cursor</div>'
       + (e.params.length ? '<details' + (regOpen || linkPick ? ' open' : '') + '><summary>registers</summary>' + regHtml + '<div class=h>Pointer-backed strings, dialogue/audio tables, sound links with play/pause previews, and music-bank resources are shown as linked data. Float, fixed-point angle, boolean, music-cue, mission-type, belt-lock, and RanxBlocker belt registers use typed controls; other numeric registers remain raw values with script-use hints where available. Linked object registers have a link... button: press it, then click the object to link to (same level; Esc cancels).</div></details>' : '')
       + scriptParameterRows(R, SI);
@@ -954,15 +1205,39 @@ export function installEntityEditor({
       const [callOff, argIndex] = String(i.dataset.scriptParam || '').split(':').map(Number);
       const call = SI && SI.c && (SI.c.parameters || []).find(x => x.call === callOff), arg = call && call.args.find(x => x.index === argIndex);
       if (!arg) return;
-      const uiKind = i.dataset.scriptParamKind || 'int', kind = uiKind === 'sound' ? 'pointer' : uiKind;
-      const value = uiKind === 'bool' ? !!i.checked : Number(i.value);
+      const uiKind = i.dataset.scriptParamKind || 'int';
       try {
-        const message = applyScriptParameterEdits(R, SI, [{ source: arg.source, type: arg.type, kind, value, call, argIndex }]);
-        if (uiKind === 'sound') {
-          const option = Array.from(i.options || []).find(o => String(o.value) === String(i.value));
-          const button = i.parentNode && i.parentNode.querySelector ? i.parentNode.querySelector('button[data-script-sound-preview]') : null;
-          if (button) { button.dataset.soundBankOff = option && option.dataset.bankOff || ''; button.disabled = !button.dataset.soundBankOff; setPreviewButton(button, 'stopped'); }
+        if (uiKind === 'sound' && String(i.value).startsWith('custom:')) {
+          const customId = String(i.value).slice(7), asset = (getProject().audioAssets || {})[customId];
+          if (!asset || !['WAVE','WAVS'].includes(asset.kind)) throw new Error('the selected imported sound is missing or has an unsupported bank type');
+          const w = scriptSourceWad(R, SI), project = getProject();
+          if (R.classClone) {
+            const key = scriptOverrideKey(w, arg.source);
+            R.classClone.soundOverrides = R.classClone.soundOverrides || {};
+            R.classClone.soundOverrides[key] = { customId, kind: asset.kind };
+            if (R.classClone.paramOverrides) delete R.classClone.paramOverrides[key];
+          } else {
+            project.scripts = project.scripts || {};
+            const script = project.scripts[w] = project.scripts[w] || { blocks: {} }; script.sounds = script.sounds || {};
+            script.sounds[String(arg.source.off)] = { customId, kind: asset.kind };
+          }
+          pruneUnusedAudioAssets(); update();
+          if (Viewer.$('ed_sum')) Viewer.$('ed_sum').textContent = 'selected imported sound ' + asset.name + ' for ' + call.native + '. Save the project and build the paired .vol/.avl to apply it.';
+          return;
         }
+        if (uiKind === 'sound') {
+          if (R.classClone) {
+            const key = scriptOverrideKey(scriptSourceWad(R, SI), arg.source);
+            if (R.classClone.soundOverrides) delete R.classClone.soundOverrides[key];
+          } else {
+            const w = scriptSourceWad(R, SI), script = getProject().scripts && getProject().scripts[w];
+            if (script && script.sounds) { delete script.sounds[String(arg.source.off)]; if (!Object.keys(script.sounds).length) delete script.sounds; }
+          }
+          pruneUnusedAudioAssets();
+        }
+        const kind = uiKind === 'sound' ? 'pointer' : uiKind;
+        const value = uiKind === 'bool' ? !!i.checked : Number(i.value);
+        const message = applyScriptParameterEdits(R, SI, [{ source: arg.source, type: arg.type, kind, value, call, argIndex }]);
         update(); if (Viewer.$('ed_sum')) Viewer.$('ed_sum').textContent = message + '. Save the project to keep it; Build patched .vol to apply it.';
       } catch (error) { if (Viewer.$('ed_sum')) Viewer.$('ed_sum').textContent = 'script parameter edit failed: ' + (error && error.message || error); }
     });
@@ -980,7 +1255,7 @@ export function installEntityEditor({
     S.querySelectorAll('select[data-mission-type-k]').forEach(i => i.onchange = () => setReg(R, +i.dataset.missionTypeK, +i.value));
     S.querySelectorAll('select[data-belt-lock-k]').forEach(i => i.onchange = () => setReg(R, +i.dataset.beltLockK, +i.value));
     S.querySelectorAll('select[data-ranx-belt-k]').forEach(i => i.onchange = () => setReg(R, +i.dataset.ranxBeltK, +i.value));
-    S.querySelectorAll('[data-text-slot]').forEach(i => { const commit = () => { setText(R, +i.dataset.textOwner, +i.dataset.textSlot, i.value, i.dataset.textKind || 'data'); if (i.dataset.musicCueName === '1') update(); }; i.onchange = commit; });
+    S.querySelectorAll('[data-text-slot]').forEach(i => { const commit = () => { setText(R, +i.dataset.textOwner, +i.dataset.textSlot, i.value, i.dataset.textKind || 'data', i.dataset.textAllowEmpty === '1'); if (i.dataset.musicCueName === '1') update(); }; i.onchange = commit; });
     S.querySelectorAll('select[data-sound-slot]').forEach(i => i.onchange = () => {
       const option = Array.from(i.options || []).find(o => String(o.value) === String(i.value));
       const row = i.parentNode, button = row && row.querySelector ? row.querySelector('button[data-sound-preview]') : null;
@@ -1020,6 +1295,37 @@ export function installEntityEditor({
         if (Viewer.$('ed_sum')) Viewer.$('ed_sum').textContent = 'audio import failed: ' + (error && error.message || error);
       } finally { input.value = ''; }
     });
+    S.querySelectorAll('button[data-script-sound-import]').forEach(b => b.onclick = () => {
+      const input = b.parentNode && b.parentNode.querySelector ? b.parentNode.querySelector('input[data-script-sound-import-file]') : null;
+      if (input && !b.disabled) input.click();
+    });
+    S.querySelectorAll('input[data-script-sound-import-file]').forEach(input => input.onchange = async () => {
+      const file = input.files && input.files[0]; if (!file) return;
+      try {
+        const kind = input.dataset.scriptSoundKind;
+        if (!['WAVE','WAVS'].includes(kind)) throw new Error('select a resolved WAVE/WAVS sound first so its storage type can be retained');
+        const asset = await importCustomAudio(file, kind);
+        const project = getProject(); project.audioAssets = project.audioAssets || {}; project.audioAssets[asset.id] = asset;
+        const w = input.dataset.scriptSoundWad, sourceOff = Number(input.dataset.scriptSoundSource);
+        if (!w || !Number.isInteger(sourceOff) || sourceOff < 0) throw new Error('script sound source is no longer available');
+        if (R.classClone) {
+          const arg = (SI && SI.c && SI.c.parameters || []).flatMap(call => call.args || []).find(candidate => candidate.source && candidate.source.off === sourceOff);
+          if (!arg) throw new Error('script sound parameter is no longer present');
+          const key = scriptOverrideKey(w, arg.source);
+          R.classClone.soundOverrides = R.classClone.soundOverrides || {};
+          R.classClone.soundOverrides[key] = { customId: asset.id, kind: asset.kind };
+          if (R.classClone.paramOverrides) delete R.classClone.paramOverrides[key];
+        } else {
+          project.scripts = project.scripts || {};
+          const script = project.scripts[w] = project.scripts[w] || { blocks: {} }; script.sounds = script.sounds || {};
+          script.sounds[String(sourceOff)] = { customId: asset.id, kind: asset.kind };
+        }
+        update();
+        if (Viewer.$('ed_sum')) Viewer.$('ed_sum').textContent = 'imported ' + asset.name + ' as ' + asset.kind + ' · ' + asset.sampleRate + ' Hz · ' + asset.channels + ' channel(s) · ' + (asset.samples / asset.sampleRate).toFixed(2) + ' s. Save the project and build the paired .vol/.avl to apply the script sound.';
+      } catch (error) {
+        if (Viewer.$('ed_sum')) Viewer.$('ed_sum').textContent = 'script audio import failed: ' + (error && error.message || error);
+      } finally { input.value = ''; }
+    });
     S.querySelectorAll('button[data-music-import]').forEach(b => b.onclick = () => {
       const input = b.parentNode && b.parentNode.querySelector ? b.parentNode.querySelector('input[data-music-import-file]') : null;
       if (input && !b.disabled) input.click();
@@ -1049,6 +1355,7 @@ export function installEntityEditor({
     if (dt) dt.ontoggle = () => { regOpen = dt.open; };
     Viewer.$('ed_cp').onclick = copy;
     Viewer.$('ed_ps').onclick = () => paste();
+    const duplicateButton = Viewer.$('ed_dup'); if (duplicateButton) duplicateButton.onclick = duplicateClass;
     const dl = Viewer.$('ed_del');
     if (dl) dl.onclick = () => {
       if (R.custom) {
@@ -1124,7 +1431,7 @@ export function installEntityEditor({
       H.regs[lp.k] = q.i >>> 0;
       if (/^EnemyGenerators?$/i.test(R.e.n) && lp.k >= 1 && lp.k <= 20) H.linkRegs.push(lp.k);
     }
-    const nm = q.n;
+    const nm = q.displayName || q.n;
     linkPick = null;
     Viewer.cv.style.cursor = '';
     afterLink(lp.L, R.e.i);
@@ -1157,6 +1464,103 @@ export function installEntityEditor({
     if (typeof previousMouseUp === 'function') previousMouseUp(e);
   };
   globalThis.addEventListener('keydown', e => { if (e.code === 'Escape' && linkPick) endPick('link pick cancelled'); });
+
+  function duplicateClass() {
+    if (!Viewer.sel) return;
+    const R = rec(Viewer.sel);
+    if (!R || R.custom || R.add) return;
+    try {
+      const g = getWad(R.w);
+      if (!g || !g.A || !g.B) throw new Error('the source level is not loaded');
+      const parsed = siWad(g.A, g.B), instance = parsed && parsed.instances[R.e.i];
+      if (!instance || instance.cls < 0) throw new Error("could not resolve the placed object script class");
+      const placedClass = parsed.classes[instance.cls];
+      const sourceClass = R.classClone && R.classClone.sourceClass || placedClass.name;
+      const baseClass = parsed.classes.find(c => c.name === sourceClass);
+      if (!baseClass) throw new Error('the original source class is no longer present in this level');
+      const sourceBlock = parsed.U(baseClass.off + 0x0c);
+      const group = parsed.classes.filter(c => parsed.U(c.off + 0x0c) === sourceBlock).sort((a, b) => a.entry - b.entry);
+      if (!group.length) throw new Error('the source class has no code-block group to duplicate');
+
+      const P = WS(R.w), usedNames = new Set(parsed.classes.map(c => c.name));
+      // A previous Duplicate class action may already have queued aliases that
+      // are not present in the source WAD yet. Include those pending names so
+      // successive duplicates cannot collide during the same project build.
+      for (const op of P.classes || []) for (const variant of op.variants || []) if (variant && variant.alias) usedNames.add(String(variant.alias));
+      let serial = 1, variants = [], aliases = null;
+      for (;;) {
+        const tryVariants = group.map((c, index) => {
+          const clean = String(c.name || 'Class').replace(/[^A-Za-z0-9_]/g, '_') || 'Class';
+          const suffix = '_' + serial + (index ? '_' + index : '');
+          return { name: c.name, alias: ('DUP_' + clean.slice(0, Math.max(1, 46 - suffix.length)) + suffix) };
+        });
+        if (tryVariants.every(v => !usedNames.has(v.alias)) && new Set(tryVariants.map(v => v.alias)).size === tryVariants.length) {
+          variants = tryVariants; aliases = Object.fromEntries(tryVariants.map(v => [v.name, v.alias])); break;
+        }
+        serial++; if (serial > 9999) throw new Error('could not allocate a unique class name');
+      }
+      const alias = aliases[sourceClass];
+      const id = 'classdup_' + R.e.i + '_' + serial;
+      const clone = {
+        id, sourceWad: R.w, sourceClass, alias, variants,
+        paramOverrides: {}, soundOverrides: {}
+      };
+      const inherited = R.classClone || null;
+      const script = (getProject().scripts || {})[R.w] || {};
+      const sourceInfo = Viewer.scr(Viewer.sel), calls = sourceInfo && sourceInfo.c && sourceInfo.c.parameters || [];
+      for (const call of calls) {
+        for (const arg of call.args || []) {
+          if (!arg.source) continue;
+          const isDirectLiteral = !!scriptLiteralInfo(arg.source, arg.type, arg.value);
+          const isModelPointer = !!SCRIPT_MODEL_NATIVES[call.native] && arg.index === 0 && arg.valueKind === 'p' && arg.source.kind === 'ri32' && arg.source.relocated;
+          const isSoundPointer = SCRIPT_SOUND_NATIVES.has(call.native) && arg.index === 0 && arg.valueKind === 'p' && arg.source.kind === 'ri32' && arg.source.relocated;
+          if (!isDirectLiteral && !isModelPointer && !isSoundPointer) continue;
+          const block = scriptSourceBlock(R.w, arg.source), key = block.p + ':' + block.index;
+          const inheritedTokenRaw = inherited && inherited.paramOverrides ? inherited.paramOverrides[key] : undefined;
+          // Treat the Step 230 null placeholder as absent when duplicating an
+          // already-cloned object as well as when building its existing clone.
+          const inheritedToken = inheritedTokenRaw == null || String(inheritedTokenRaw).trim().toLowerCase() === 'null' ? undefined : inheritedTokenRaw;
+          // A newly duplicated class already contains the exact source bytecode.
+          // Store only copy-on-write differences, not a snapshot of every literal.
+          // Reassembling an untouched block is unnecessary and can make an otherwise
+          // byte-identical clone fail when the formatter cannot express an unrelated
+          // instruction in that block (for example, a decoded null operand).
+          const sourceText = IA.fmtBlock(block.g.A, block.p, block.n, block.c.rel, null, IA.extTargets(block.c));
+          const sourceItems = IA.parseBlockText(sourceText).items.filter(item => item.ln);
+          const originalToken = sourceItems[block.index] && sourceItems[block.index].ln.ops[1];
+          const currentToken = block.item && block.item.ln && block.item.ln.ops[1];
+          const activeToken = inheritedToken !== undefined ? inheritedToken : currentToken;
+          if (activeToken !== undefined && activeToken !== originalToken) clone.paramOverrides[key] = activeToken;
+          if (isSoundPointer) {
+            const prior = inherited && inherited.soundOverrides && inherited.soundOverrides[key];
+            const globalSound = (script.sounds || {})[String(arg.source.off)];
+            const sound = prior || globalSound;
+            if (sound && sound.customId) clone.soundOverrides[key] = { customId: String(sound.customId), kind: sound.kind || (getProject().audioAssets || {})[sound.customId]?.kind || 'WAVE' };
+          }
+        }
+      }
+
+      R.m.classAlias = alias;
+      R.m.classClone = clone;
+      P.classes.push({
+        cloneId: id,
+        from: { w: R.w, name: sourceClass },
+        variants,
+        preserveExternalEvents: true
+      });
+      pruneUnusedAudioAssets();
+      const selectedLevel = Viewer.sel.L, selectedIndex = R.e.i;
+      // Refresh rebuilds Viewer.all from the project-backed level entities. Rebind
+      // selection afterwards so the inspector and 3D labels immediately show the
+      // new private class alias instead of retaining the stale pre-refresh object.
+      Viewer.refresh();
+      Viewer.sel = Viewer.all.find(e => e.L === selectedLevel && e.i === selectedIndex) || null;
+      Viewer.inspect(Viewer.sel); update(); Viewer.need = true;
+      if (Viewer.$('ed_sum')) Viewer.$('ed_sum').textContent = 'created unique script class ' + alias + ' for placed object #' + R.e.i + '; its direct parameters can now be edited independently. Build the level to apply the new class.';
+    } catch (error) {
+      if (Viewer.$('ed_sum')) Viewer.$('ed_sum').textContent = 'could not duplicate script class: ' + (error && error.message || error);
+    }
+  }
 
   function copy() {
     if (!Viewer.sel) return;

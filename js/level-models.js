@@ -5,6 +5,24 @@ import {parseTga, alphaProps, readWad, instances as parseLcsInstances} from './v
 import { preferredCleanDonorLcm } from './sky-environment-policy.js?v=step178-paired-sky-donor';
 
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+export function resolveStandaloneVolumeSelection(record,loadedVolumes=[],templateVolume=''){
+  const volumes=[...new Set((loadedVolumes||[]).map(v=>String(v||'').trim()).filter(Boolean))];
+  const next={...(record||{})},id=String(next.standaloneId||'').trim(),idMatch=id.match(/^(\d{2})-(\d{2})$/);
+  const savedVolume=String(next.targetVol||'').trim();
+  const existing=volumes.find(v=>v.toLowerCase()===savedVolume.toLowerCase());
+  const byId=idMatch&&volumes.find(v=>v.slice(0,2)===idMatch[1]);
+  const selected=String(templateVolume||byId||existing||savedVolume||'');
+  const loadedSelection=volumes.find(v=>v.toLowerCase()===selected.toLowerCase())||'';
+  if(loadedSelection){
+    const prefix=loadedSelection.slice(0,2),match=id.match(/^(\d{2})-(\d{2})$/);
+    if(match&&match[1]!==prefix)next.standaloneId=prefix+'-'+match[2];
+    if(!next.targetLcm)next.targetVol=loadedSelection;
+  }
+  return {record:next,selected,loadedSelection};
+}
+export function shouldShowStandaloneLevelPreview(record,activeLevels=[],selectedId=null,previewLevelActive=false){
+  return !!record&&!!String(record.standaloneId||'').trim()&&record.id===selectedId&&((activeLevels||[]).length===0||previewLevelActive===true);
+}
 const MATERIAL_TAG_NAMES={'0x0000':'(no debug text)','0x0001':"Can't run on this",'0x0002':'Grass','0x0003':'Gravel','0x0004':'Gravel','0x0005':'Wood (Rough)','0x0006':'Wood (Polished)','0x0007':'Stone','0x0008':'Marble','0x0009':'Carpet','0x000A':'Metal (Solid)','0x000B':'Metal (Hollow)','0x000C':'Glass','0x000D':'Water','0x000E':'Speed Boost','0x000F':'Slippy','0x0010':'Sticky','0x0011':'(no debug text)','0x0101':"Can't run on this",'0x0105':'Wood (Rough)','0x010A':'Metal (Solid)'};
 function tagColour(tag){
   // Stable, deliberately high-contrast colours so adjacent collision tags remain distinguishable.
@@ -88,7 +106,7 @@ function buildLevelModelPreview(data,THREE,initial={}){
     dispose(){if(disposed)return;disposed=true;root.traverse(o=>{if(o.geometry)o.geometry.dispose();if(o.material){for(const m of[].concat(o.material)){if(m.map&&!textures.includes(m.map))m.map.dispose();m.dispose()}}});for(const t of new Set(textures))t.dispose()}
   };
 }
-function installLevelModelPanel({Viewer,THREE=globalThis.THREE,getProject,setProject}){
+function installLevelModelPanel({Viewer,THREE=globalThis.THREE,getProject,setProject,EC=null,getWad=null}){
   const $=id=>document.getElementById(id),button=$('ilm_launch');
   if(!button)throw new Error('level-model import launcher is missing from index.html');
   const panel=document.createElement('section');panel.id='ilm_panel';panel.style.cssText='display:none;position:fixed;z-index:20;left:260px;top:34px;width:min(430px,calc(100vw - 274px));max-height:calc(100vh - 44px);overflow:auto;box-sizing:border-box;background:#080b10f2;color:#ddd;border:1px solid #48505b;border-radius:5px;padding:9px;font:12px/1.4 sans-serif;box-shadow:0 6px 22px #000b';
@@ -106,21 +124,78 @@ function installLevelModelPanel({Viewer,THREE=globalThis.THREE,getProject,setPro
   const el=Object.fromEntries(ids.map(id=>[id,$(id)]));
   let records=new Map(),selected=null,serial=0;
   const project=()=>getProject()||{},list=()=>Array.isArray(project().levelModels)?project().levelModels:(project().levelModels=[]);
-  function saveRecord(record){const arr=list(),i=arr.findIndex(x=>x.id===record.id);if(i>=0)arr[i]=record;else arr.push(record)}
   function selectedEntry(){return records.get(selected)||null}
   function setStatus(text){el.ilm_info.textContent=text}
+  function previewDonorPair(record){
+    const id=String(record&&record.standaloneId||'').trim();if(!/^\d{2}-\d{2}$/.test(id))return null;
+    const files=(Viewer.files||[]).filter(file=>file&&!file.projectBuildOutput&&!file.projectPreviewTarget);
+    const targetVolume=String(record.targetVol||id.slice(0,2)+'.vol').toLowerCase();
+    const targetLcm=String(record.targetLcm||record.cleanDonorLcm||preferredCleanDonorLcm(targetVolume)||'').trim();
+    if(!targetLcm)return null;
+    const lcmFile=files.find(file=>String(file.name||'').toLowerCase()===targetLcm.toLowerCase()&&String(file.vol||'').toLowerCase()===targetVolume);
+    if(!lcmFile)return null;
+    const lcsName=String(lcmFile.name).replace(/\.LCM$/i,'.LCS');
+    const lcsFile=files.find(file=>String(file.name||'').toLowerCase()===lcsName.toLowerCase()&&String(file.vol||'').toLowerCase()===targetVolume);
+    return lcsFile?{lcmFile,lcsFile,targetVolume}:null;
+  }
+  function openProjectPreview(id){
+    const entry=[...records.values()].find(candidate=>candidate.preview&&String(candidate.record.standaloneId||'').trim()===String(id));
+    if(!entry)return false;
+    selected=entry.record.id;panel.style.display='block';renderList();el.ilm_asset.value=selected;
+    const target=Viewer.files?.find(file=>file&&file.projectPreviewTarget&&String(file.name||'').toLowerCase()===(String(id)+'.LCS').toLowerCase());
+    let editable=false;
+    if(target&&typeof Viewer.openProjectPreviewLevel==='function'){
+      const visibleClasses=entry.record.targetLcm?null:['NinjaStartPoint',...(entry.record.copyHubSkyEnvironment?['CustomSkydome','SkydomeBlank']:[])];
+      try{editable=Viewer.openProjectPreviewLevel(id,{visibleClasses})===true}catch(error){console.error('could not open editable standalone target',error)}
+    }
+    if(!editable){if(Array.isArray(Viewer.D))Viewer.D=[];if(typeof Viewer.refresh==='function')Viewer.refresh()}
+    const volume=entry.record.targetVol||String(id).slice(0,2)+'.vol';
+    setStatus(editable
+      ?'Standalone project preview '+id+' is open and editable. The target LCS is a read-only view of '+(target.projectPreviewSource||'the selected clean donor')+'; edits are stored against '+id+'.LCS and will be merged into the new chunk at Build time. The retail '+volume+' remains unchanged.'
+      :'Standalone project preview '+id+' is open, but its editable LCS target is not ready. Load '+volume+' and a compatible base/donor LCM+LCS pair (or select one in this panel) to enable prefab placement. The retail archive is not modified.');
+    const targetSelect=Viewer.$&&Viewer.$('ed_lv');if(editable&&targetSelect){targetSelect.value=id;if(typeof targetSelect.onchange==='function')targetSelect.onchange()}
+    if(entry.preview.bounds)Viewer.frameBounds(entry.preview.bounds);
+    syncPreviewVisibility();return true;
+  }
+  function publishProjectPreviewLevels(){
+    const entries=[],targets=[];
+    for(const entry of records.values()){
+      const id=String(entry.record.standaloneId||'').trim();
+      if(!entry.preview||entry.record.buildMode!=='native-static'||!/^\d{2}-\d{2}$/.test(id))continue;
+      const targetVol=entry.record.targetVol||id.slice(0,2)+'.vol';
+      entries.push({id,name:entry.record.name||entry.record.sourceName||'Standalone project level',recordId:entry.record.id,targetVol});
+      const pair=previewDonorPair(entry.record);
+      if(pair){
+        const alias={...pair.lcsFile,name:id+'.LCS',projectPreviewTarget:true,projectPreviewRecordId:entry.record.id,projectPreviewSource:pair.lcsFile.name};
+        targets.push({id,recordId:entry.record.id,sourceName:pair.lcsFile.name,file:alias});
+        // A selected template is cloned into the new chunk, so show its LCM
+        // geometry alongside the .inilevel overlay. Clean-donor geometry is
+        // deliberately omitted because clean builds strip it from the output.
+        if(entry.record.targetLcm){
+          const lcmAlias={...pair.lcmFile,name:id+'.LCM',projectPreviewTarget:true,projectPreviewRecordId:entry.record.id,projectPreviewSource:pair.lcmFile.name};
+          targets.push({id,recordId:entry.record.id,sourceName:pair.lcmFile.name,file:lcmAlias});
+        }
+      }
+    }
+    if(typeof Viewer.setProjectPreviewLevels==='function')Viewer.setProjectPreviewLevels(entries,openProjectPreview);
+    if(typeof Viewer.setProjectPreviewTargets==='function')Viewer.setProjectPreviewTargets(targets);
+  }
+  function saveRecord(record){const arr=list(),i=arr.findIndex(x=>x.id===record.id);if(i>=0)arr[i]=record;else arr.push(record);publishProjectPreviewLevels()}
   function renderList(){const arr=list();el.ilm_asset.innerHTML=arr.map(r=>'<option value="'+esc(r.id)+'">'+esc(r.name||r.sourceName||'Level model')+'</option>').join('')||'<option value="">(no imported level models)</option>';if(selected&&arr.some(r=>r.id===selected))el.ilm_asset.value=selected;else selected=arr[0]?.id||null;el.ilm_asset.disabled=!arr.length;updateSelection()}
   function tagSummary(data){if(!data.collision)return 'No collision stream in this bundle.';return Object.entries(data.collision.tagCounts).sort((a,b)=>a[0].localeCompare(b[0])).map(([tag,n])=>tag+' '+(MATERIAL_TAG_NAMES[tag]||'(unmapped)')+' × '+n).join('  ')||'Collision stream contains no triangles.'}
-  function loadedVolumeNames(){return [...new Set((Viewer.files||[]).map(f=>f&&String(f.vol||'').trim()).filter(v=>/^\d{2}\.vol$/i.test(v)))].sort((a,b)=>a.localeCompare(b))}
-  function updateTargetSelect(record){const loaded=(Viewer.files||[]).filter(f=>f&&/\.LCM$/i.test(f.name||'')).sort((a,b)=>a.name.localeCompare(b.name));const saved=record&&record.targetLcm||'',clean=!!(record&&String(record.standaloneId||'').trim());const placeholder=clean?'(none — create clean standalone LCM)':(loaded.length?'(select a loaded level LCM)':'(load a .vol or loose .LCM first)');const options=['<option value="">'+placeholder+'</option>',...loaded.map(f=>'<option value="'+esc(f.name)+'">'+esc(f.name)+(f.vol?' · '+esc(f.vol):' · loose LCM')+'</option>')];if(saved&&!loaded.some(f=>f.name.toLowerCase()===saved.toLowerCase()))options.push('<option value="'+esc(saved)+'">'+esc(saved)+' (not currently loaded)</option>');el.ilm_target.innerHTML=options.join('');el.ilm_target.value=saved}
+  function loadedVolumeNames(){return [...new Set((Viewer.files||[]).filter(f=>f&&!f.projectBuildOutput).map(f=>String(f.vol||'').trim()).filter(v=>/^\d{2}\.vol$/i.test(v)))].sort((a,b)=>a.localeCompare(b))}
+  function updateTargetSelect(record){const loaded=(Viewer.files||[]).filter(f=>f&&!f.projectBuildOutput&&!f.projectPreviewTarget&&/\.LCM$/i.test(f.name||'')).sort((a,b)=>a.name.localeCompare(b.name));const saved=record&&record.targetLcm||'',clean=!!(record&&String(record.standaloneId||'').trim());const placeholder=clean?'(none — create clean standalone LCM)':(loaded.length?'(select a loaded level LCM)':'(load a .vol or loose .LCM first)');const options=['<option value="">'+placeholder+'</option>',...loaded.map(f=>'<option value="'+esc(f.name)+'">'+esc(f.name)+(f.vol?' · '+esc(f.vol):' · loose LCM')+'</option>')];if(saved&&!loaded.some(f=>f.name.toLowerCase()===saved.toLowerCase()))options.push('<option value="'+esc(saved)+'">'+esc(saved)+' (not currently loaded)</option>');el.ilm_target.innerHTML=options.join('');el.ilm_target.value=saved}
   function updateStandaloneVolumeSelect(record){
-    const volumes=loadedVolumeNames(),id=String(record&&record.standaloneId||'').trim(),idMatch=id.match(/^(\d{2})-(\d{2})$/),template=(Viewer.files||[]).find(f=>record&&record.targetLcm&&f&&f.name.toLowerCase()===String(record.targetLcm).toLowerCase()),templateVol=template&&template.vol||'';
-    const existing=volumes.find(v=>v.toLowerCase()===String(record&&record.targetVol||'').toLowerCase());
-    const byId=idMatch&&volumes.find(v=>v.slice(0,2)===idMatch[1]);
-    let selected=templateVol||byId||existing||'';
-    if(selected){const prefix=selected.slice(0,2),match=String(record.standaloneId||'').trim().match(/^(\d{2})-(\d{2})$/);if(match&&match[1]!==prefix){record.standaloneId=prefix+'-'+match[2];el.ilm_standalone_id.value=record.standaloneId;}if(!record.targetLcm)record.targetVol=selected;saveRecord(record);}
-    else if(record&&!record.targetLcm&&record.targetVol&&!volumes.some(v=>v.toLowerCase()===String(record.targetVol).toLowerCase())){record.targetVol='';saveRecord(record);}
+    const volumes=loadedVolumeNames(),id=String(record&&record.standaloneId||'').trim(),template=(Viewer.files||[]).find(f=>record&&record.targetLcm&&f&&f.name.toLowerCase()===String(record.targetLcm).toLowerCase()),templateVol=template&&template.vol||'';
+    // A project may be reopened before its destination VOL is loaded. Keep the
+    // saved destination as project data; only infer/change it from a VOL that
+    // is actually present in this editor session.
+    const selection=resolveStandaloneVolumeSelection(record,volumes,templateVol),selected=selection.selected,loadedSelection=selection.loadedSelection;
+    if(record.standaloneId!==selection.record.standaloneId){record.standaloneId=selection.record.standaloneId;el.ilm_standalone_id.value=record.standaloneId;}
+    if(record.targetVol!==selection.record.targetVol){record.targetVol=selection.record.targetVol;}
+    if(loadedSelection)saveRecord(record);
     const options=['<option value="">'+(volumes.length?'(choose destination VOL)':'(load a .vol first)')+'</option>',...volumes.map(v=>'<option value="'+esc(v)+'">'+esc(v)+'</option>')];
+    if(selected&&!loadedSelection)options.push('<option value="'+esc(selected)+'">'+esc(selected)+' (not currently loaded)</option>');
     el.ilm_standalone_volume.innerHTML=options.join('');el.ilm_standalone_volume.value=selected||'';el.ilm_standalone_volume.disabled=!id||!!record?.targetLcm||!volumes.length;
     updateCleanDonorSelect(record);
   }
@@ -128,7 +203,7 @@ function installLevelModelPanel({Viewer,THREE=globalThis.THREE,getProject,setPro
   function pairedSkyInfo(lcmFile){
     if(!lcmFile)return {kind:'missing',lcsName:''};
     const lcsName=String(lcmFile.name||'').replace(/\.LCM$/i,'.LCS');
-    const lcsFile=(Viewer.files||[]).find(f=>f&&f.name.toLowerCase()===lcsName.toLowerCase()&&String(f.vol||'').toLowerCase()===String(lcmFile.vol||'').toLowerCase());
+    const lcsFile=(Viewer.files||[]).find(f=>f&&!f.projectBuildOutput&&!f.projectPreviewTarget&&f.name.toLowerCase()===lcsName.toLowerCase()&&String(f.vol||'').toLowerCase()===String(lcmFile.vol||'').toLowerCase());
     if(!lcsFile)return {kind:'missing',lcsName};
     const cached=pairedSkyCache.get(lcsFile);if(cached)return cached;
     let info;
@@ -141,7 +216,7 @@ function installLevelModelPanel({Viewer,THREE=globalThis.THREE,getProject,setPro
   }
   function updateCleanDonorSelect(record){
     const id=String(record&&record.standaloneId||'').trim(),volume=String(record&&record.targetVol||((id.match(/^(\d{2})-/)||[])[1]?id.slice(0,2)+'.vol':'')).toLowerCase(),saved=String(record&&record.cleanDonorLcm||'').trim();
-    const candidates=(Viewer.files||[]).filter(f=>f&&/\.LCM$/i.test(f.name||'')&&String(f.vol||'').toLowerCase()===volume&&!(volume==='40.vol'&&['40-66.lcm','40-78.lcm'].includes(f.name.toLowerCase()))).sort((a,b)=>a.name.localeCompare(b.name));
+    const candidates=(Viewer.files||[]).filter(f=>f&&!f.projectBuildOutput&&!f.projectPreviewTarget&&/\.LCM$/i.test(f.name||'')&&String(f.vol||'').toLowerCase()===volume&&!(volume==='40.vol'&&['40-66.lcm','40-78.lcm'].includes(f.name.toLowerCase()))).sort((a,b)=>a.name.localeCompare(b.name));
     const preferredDonor=preferredCleanDonorLcm(volume),preferredFile=candidates.find(f=>preferredDonor&&f.name.toLowerCase()===preferredDonor.toLowerCase());
     const preferredSky=preferredFile?pairedSkyInfo(preferredFile):null;
     const preferredLabel=preferredDonor?(preferredDonor+(preferredSky?' · '+preferredSky.display:' · paired LCS unavailable')):'';
@@ -151,14 +226,32 @@ function installLevelModelPanel({Viewer,THREE=globalThis.THREE,getProject,setPro
     el.ilm_clean_donor.innerHTML=options.join('');el.ilm_clean_donor.value=saved;
     el.ilm_clean_donor.disabled=!id||!!(record&&record.targetLcm)||!volume;
   }
-  if(typeof Viewer.subscribeFilesChanged==='function') Viewer.subscribeFilesChanged(()=>{const record=selectedEntry()?.record||null;updateTargetSelect(record);if(record)updateStandaloneVolumeSelect(record)});
-  function updateSelection(){const entry=selectedEntry();if(!entry){el.ilm_info.textContent='No .inilevel bundles imported.';el.ilm_tags.textContent='';updateTargetSelect(null);el.ilm_standalone_volume.innerHTML='<option value="">(load a .vol first)</option>';el.ilm_standalone_volume.value='';el.ilm_standalone_volume.disabled=true;el.ilm_clean_donor.innerHTML='<option value="">(auto — safest compatible donor)</option>';el.ilm_clean_donor.value='';el.ilm_clean_donor.disabled=true;return}
+  function syncPreviewVisibility(){
+    const active=Array.isArray(Viewer.D)?Viewer.D:[];
+    for(const entry of records.values()){
+      if(!entry.preview||!String(entry.record.standaloneId||'').trim())continue;
+      // Separate streamed chunks are real levels, not scenery overlays for
+      // every loaded level. Keep their .inilevel preview visible only while
+      // the viewer has no retail/derived level scene loaded; once a level is
+      // loaded, its own LCM supplies the geometry (or the preview stays hidden
+      // while the user is viewing another level).
+      const id=String(entry.record.standaloneId||'').trim(),archive=Viewer.levels&&Viewer.levels[id];
+      const built=!!(archive&&Object.values(archive).some(file=>file&&!file.projectPreviewTarget&&file.projectBuildOutput));
+      const previewActive=active.some(level=>level&&level.projectPreviewLevel&&String(level.id)===id)&&!built;
+      entry.preview.root.visible=shouldShowStandaloneLevelPreview(entry.record,active,selected,previewActive);
+    }
+    Viewer.need=true;
+  }
+  if(typeof Viewer.subscribeFilesChanged==='function') Viewer.subscribeFilesChanged(()=>{publishProjectPreviewLevels();const record=selectedEntry()?.record||null;updateTargetSelect(record);if(record)updateStandaloneVolumeSelect(record);syncPreviewVisibility()});
+  if(typeof Viewer.subscribeLoadedLevelsChanged==='function') Viewer.subscribeLoadedLevelsChanged(syncPreviewVisibility);
+  function updateSelection(){const entry=selectedEntry();if(!entry){el.ilm_info.textContent='No .inilevel bundles imported.';el.ilm_tags.textContent='';updateTargetSelect(null);el.ilm_standalone_volume.innerHTML='<option value="">(load a .vol first)</option>';el.ilm_standalone_volume.value='';el.ilm_standalone_volume.disabled=true;el.ilm_clean_donor.innerHTML='<option value="">(auto — safest compatible donor)</option>';el.ilm_clean_donor.value='';el.ilm_clean_donor.disabled=true;syncPreviewVisibility();return}
     updateTargetSelect(entry.record);
     if(!entry.data||!entry.preview){el.ilm_info.textContent=(entry.record.sourceName||entry.record.name||'Level model')+'\nCould not restore this bundle: '+(entry.error?.message||'unknown import error');el.ilm_tags.textContent='';return}
     const {record,data,preview}=entry, s=record.preview||{};delete record.skyEnvironmentSourceLcs;
     el.ilm_render.checked=s.renderVisible!==false;el.ilm_textures.checked=s.textures!==false;el.ilm_vcolors.checked=s.vertexColors!==false;el.ilm_collision.value=s.collisionMode||'off';el.ilm_placement.value=record.placementMode==='world'?'world':'start';el.ilm_copy_hub_sky.checked=!!record.copyHubSkyEnvironment;el.ilm_copy_hub_sky.disabled=!String(record.standaloneId||'').trim()||!!record.targetLcm;el.ilm_buildmode.value=record.buildMode==='native-static'?'native-static':'object';el.ilm_standalone_id.value=record.standaloneId||'';el.ilm_standalone_id.disabled=el.ilm_buildmode.value!=='native-static';updateStandaloneVolumeSelect(record);el.ilm_placementrow.style.display='block';el.ilm_buildnote.textContent=el.ilm_buildmode.value==='native-static'?(record.standaloneId?'Separate chunk: leave Template LCM blank for a clean custom-only LCM, or select one to clone its static scenery/collision. A compatible donor pair supplies loader scaffolding; the new LCM donor render/collision is cleared in clean mode. No StreamNextArea link is added automatically.':'Native static geometry is appended to the selected target LCM and registered in its spatial cells.'):'STRAT object mode uses the renderer path already confirmed in-game. It creates a placed object with its own CollMesh, but large objects can be distance-culled and this does not create a new LCM chunk.';
     el.ilm_tags.textContent='Collision material tags: '+tagSummary(data);
     const st=preview.stats;el.ilm_info.textContent=record.sourceName+'\n'+st.renderParts+' render part(s), '+st.renderVertices.toLocaleString()+' vertices, '+st.renderTriangles.toLocaleString()+' triangles\n'+st.collisionTriangles.toLocaleString()+' collision triangles\n'+(preview.bounds?'Bounds: ['+preview.bounds.map(v=>Number(v.toFixed(3))).join(', ')+']':'Bounds unavailable');
+    syncPreviewVisibility();
   }
   function applySettings(){const entry=selectedEntry();if(!entry)return;const preview=entry.preview,record=entry.record;record.preview={renderVisible:el.ilm_render.checked,textures:el.ilm_textures.checked,vertexColors:el.ilm_vcolors.checked,collisionMode:el.ilm_collision.value};preview.setSettings(record.preview);saveRecord(record);Viewer.need=true}
   function syncFromProject(){for(const e of records.values()){if(e.preview){e.preview.dispose();if(e.preview.root.parent)e.preview.root.parent.remove(e.preview.root)}}records.clear();
@@ -166,10 +259,10 @@ function installLevelModelPanel({Viewer,THREE=globalThis.THREE,getProject,setPro
       try{if(!record.bundle)throw new Error('project entry has no stored bundle data');const data=parseIninjaLevelBundle(base64ToBytes(record.bundle));const preview=buildLevelModelPreview(data,THREE,record.preview||{});record.name=record.name||data.manifest.name;const entry={record,data,preview};records.set(record.id,entry);Viewer.root.add(preview.root)}
       catch(error){records.set(record.id,{record,data:null,preview:null,error});console.error('could not restore .inilevel '+(record.name||record.id),error)}
     }
-    renderList();Viewer.need=true;
+    renderList();publishProjectPreviewLevels();syncPreviewVisibility();Viewer.need=true;
   }
   button.addEventListener('click',()=>{panel.style.display=panel.style.display==='none'?'block':'none';if(panel.style.display==='block')renderList()});
-  el.ilm_close.onclick=()=>panel.style.display='none';el.ilm_import.onclick=()=>el.ilm_file.click();el.ilm_save.onclick=()=>{const save=Viewer.$('ed_save');if(save&&typeof save.onclick==='function'){save.onclick();const summary=Viewer.$('ed_sum');if(summary&&summary.textContent)setStatus(summary.textContent)}else setStatus('The project save service is not ready yet.');};
+  el.ilm_close.onclick=()=>panel.style.display='none';el.ilm_import.onclick=()=>el.ilm_file.click();el.ilm_save.onclick=async()=>{const save=Viewer.$('ed_save');if(save&&typeof save.onclick==='function'){await save.onclick();const summary=Viewer.$('ed_sum');if(summary&&summary.textContent)setStatus(summary.textContent)}else setStatus('The project save service is not ready yet.');};
   el.ilm_file.onchange=async ev=>{const file=ev.target.files&&ev.target.files[0];if(!file)return;try{setStatus('Reading '+file.name+'…');const bytes=new Uint8Array(await file.arrayBuffer()),data=parseIninjaLevelBundle(bytes);const id='level_'+Date.now().toString(36)+'_'+(++serial).toString(36);const record={id,name:data.manifest.name||file.name.replace(/\.inilevel$/i,''),sourceName:file.name,byteLength:bytes.length,bundle:bytesToBase64(bytes),buildMode:'object',placementMode:'start',preview:{renderVisible:true,textures:true,vertexColors:true,collisionMode:'off'}};list().push(record);syncFromProject();selected=id;renderList();el.ilm_asset.value=id;panel.style.display='block';setStatus('Imported '+file.name+' successfully.');}
     catch(error){setStatus('Import failed: '+(error&&error.message||error));console.error(error)}finally{ev.target.value=''}};
   el.ilm_asset.onchange=()=>{selected=el.ilm_asset.value;updateSelection()};

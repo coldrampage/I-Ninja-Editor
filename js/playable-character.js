@@ -72,7 +72,7 @@ const MAX_NATIVE_SKIN_RECORDS = 100000;
 // Ninja player rig. Offsets are the verified ModelEx/descriptor/Skin/skeleton
 // objects inside their original level LCS; source volumes must be loaded at build.
 // Accessory exclusions are source render-part offsets, not global UI part numbers.
-const NATIVE_NPC_PROFILES = Object.freeze({
+export const NATIVE_NPC_PROFILES = Object.freeze({
   sensei:Object.freeze({id:'sensei',label:'Sensei',volume:'10.vol',wad:'10-00.LCS',modelEx:0x33dff0,descriptor:0x2e3bd0,skin:0x2e3c30,skeleton:0x2a3770,expectedBones:30,expectedParts:24,roots:{rig:1,actor:28,movement:29},boneAliases:{12:15},excludePartOffsets:[0x3ef5a0],accessoryNote:'Cane render part removed (source part #155, 106 vertices).'}),
   rax:Object.freeze({id:'rax',label:'Rax / Ranx',volume:'10.vol',wad:'10-05.LCS',modelEx:0x1878b0,descriptor:0x185930,skin:0x185990,skeleton:0x13bd00,expectedBones:23,expectedParts:16,roots:{rig:1,actor:21,movement:22},boneAliases:{8:30}}),
   ranxblocker:Object.freeze({id:'ranxblocker',label:'RanxBlocker',volume:'10.vol',wad:'10-05.LCS',modelEx:0x187b90,descriptor:0x17a6e0,skin:0x17a740,skeleton:0x13bd00,expectedBones:23,expectedParts:19,roots:{rig:1,actor:21,movement:22},boneAliases:{8:30}}),
@@ -342,10 +342,6 @@ function asConfig(value={}) {
   // Malakai is temporarily unavailable because the in-game retarget did not
   // improve its proportions. Migrate saved selections to the safe default.
   if(config.profile==='malakai')config.profile='twikki';
-  // Native base-game presets are complete character selections: they apply
-  // to both eyeball-rider classes as well as the main player. Keep the shared
-  // target checkbox checked and locked for these profiles.
-  if(NATIVE_NPC_PROFILES[config.profile])config.replaceEyeball=true;
   return config;
 }
 function classOwnedEvents(w,az,c,index) {
@@ -897,7 +893,7 @@ function processHeadClasses(A,B,wadName,{hideHead}) {
 }
 
 export function discoverPlayableCharacterTargets({Viewer,getWad,config:rawConfig}) {
-  const config=asConfig(rawConfig), files=(Viewer.files||[]).filter(f=>f?.vol&&/\.LCS$/i.test(f.name||''));
+  const config=asConfig(rawConfig), files=(Viewer.files||[]).filter(f=>f?.vol&&!f.projectPreviewTarget&&/\.LCS$/i.test(f.name||''));
   const found=new Map(), scanWarnings=[];
   if(!config.enabled)return {wads:[],found,scanWarnings,volumes:[...new Set(files.map(f=>f.vol))],missingVolumes:[]};
   if(config.replaceMain&&getWad(MAIN.wad))found.set(MAIN.wad,new Set(['main-player-body']));
@@ -916,7 +912,7 @@ export function discoverPlayableCharacterTargets({Viewer,getWad,config:rawConfig
     }
   }
   const volumes=[...new Set(files.map(f=>String(f.vol)))];
-  const missingVolumes=['20.vol'].filter(v=>!volumes.some(x=>x.toLowerCase()===v));
+  const missingVolumes=config.hideHead ? ['20.vol'].filter(v=>!volumes.some(x=>x.toLowerCase()===v)) : [];
   return {wads:[...found.keys()],found,scanWarnings,volumes,missingVolumes};
 }
 
@@ -1081,12 +1077,12 @@ export function installPlayableCharacterPanel({Viewer,getProject,setProject,load
     const profile=host.querySelector('#ed_pc_profile');if(profile)profile.value=c.profile;
     const main=host.querySelector('#ed_pc_main'),eyeball=host.querySelector('#ed_pc_eyeball');
     if(main){main.disabled=false;const label=host.querySelector('#ed_pc_main_label');if(label)label.textContent=custom?'Replace the main playable Ninja body with this .inichar':twikki?'Replace the main playable Ninja body with Twikki':`Replace the main playable Ninja body with ${npc?.label||'selected character'}`;}
-    if(eyeball){eyeball.disabled=!!npc;if(npc)eyeball.checked=true;const label=host.querySelector('#ed_pc_eyeball_label');if(label)label.textContent=custom?'Replace both 44-bone eyeball-riding variants (10-99 and 70-99) with this .inichar':'Replace the eyeball-riding character variants (10-99 and 70-99)';}
+    if(eyeball){eyeball.disabled=false;const label=host.querySelector('#ed_pc_eyeball_label');if(label)label.textContent=custom?'Replace both 44-bone eyeball-riding variants (10-99 and 70-99) with this .inichar':'Replace the eyeball-riding character variants (10-99 and 70-99)';}
     const intro=host.querySelector('#ed_pc_profile_help');
     if(intro){
       if(custom)intro.textContent="Custom .inichar keeps each target's original ModelEx and four native skinned slots. The 46-bone Blender rig is compatible with the 44-bone 10-99/70-99 variants because their first 44 bones match exactly; positive weights on the two extra helper bones are rejected for those variants.";
       else if(twikki)intro.textContent='Twikki is retargeted onto the target Ninja animation rig; the target level skeleton is updated to the retargeted Twikki bind pose.';
-      else intro.textContent=`${npc?.label||'Native character'} is copied from ${npc?.volume} ${npc?.wad} and semantically retargeted onto the main 46-bone Ninja rig and both 44-bone eyeball-rider rigs. The two eyeball-rider variants are included automatically with this preset. Load the source volume plus 10.vol and 70.vol before building. This is an experimental animation retarget; source NPC animation clips are not copied. ${npc?.accessoryNote||''}`;
+      else intro.textContent=`${npc?.label||'Native character'} is copied from ${npc?.volume} ${npc?.wad} and semantically retargeted onto the main 46-bone Ninja rig. Both 44-bone eyeball-rider variants can optionally use the same retarget through the checkbox above; load 10.vol and 70.vol only when that option is selected. Load the source volume before replacing either target. This is an experimental animation retarget; source NPC animation clips are not copied. ${npc?.accessoryNote||''}`;
     }
     const customSection=host.querySelector('#ed_pc_custom_section');if(customSection)customSection.style.display=custom?'block':'none';
     const fillLabel=host.querySelector('#ed_pc_fill_all_slots_label'),fill=host.querySelector('#ed_pc_fill_all_slots');
@@ -1141,9 +1137,8 @@ export function installPlayableCharacterPanel({Viewer,getProject,setProject,load
     </div>`;
     for(const [id,key] of [['ed_pc_enabled','enabled'],['ed_pc_main','replaceMain'],['ed_pc_eyeball','replaceEyeball'],['ed_pc_head','hideHead']])host.querySelector('#'+id).onchange=e=>writeConfig({[key]:e.target.checked});
     host.querySelector('#ed_pc_profile').onchange=e=>{
-      const value=e.target.value,patch={profile:value,replaceMain:true};
-      if(NATIVE_NPC_PROFILES[value])patch.replaceEyeball=true;
-      writeConfig(patch);syncFromProject();
+      const value=e.target.value;
+      writeConfig({profile:value,replaceMain:true});syncFromProject();
     };
     host.querySelector('#ed_pc_preview_open').onclick=()=>openCustomPreview();
     host.querySelector('#ed_pc_fill_all_slots').onchange=e=>writeConfig({customFillAllSkinSlots:e.target.checked,customFillAllSkinSlotsExplicit:true});
