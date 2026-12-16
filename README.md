@@ -32,6 +32,8 @@ Saving a project file. (wow)
 
 Exporting a distributable patch file
 
+Enemy/level objective/level door randomizer
+
 
 Wip
 
