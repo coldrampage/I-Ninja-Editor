@@ -14,6 +14,7 @@
 #insp .dim{color:#789}
 #tabs{position:fixed;top:0;left:258px;z-index:5;display:flex;gap:2px}#tabs button{background:#000c;color:#ccc;border:1px solid #444;border-top:0;padding:3px 14px;cursor:pointer}#tabs button.on{background:#234;color:#fff;border-color:#68a}
 #scr{position:fixed;top:0;bottom:0;left:250px;right:0;background:#14161a;z-index:3;display:none;padding-top:26px;box-sizing:border-box}
+#rand{position:fixed;top:0;bottom:0;left:250px;right:0;background:#14161a;z-index:3;display:none;padding:40px 16px 16px;box-sizing:border-box;overflow:auto}
 #scr .col{display:flex;flex-direction:column;border-right:1px solid #333;width:330px;min-width:260px}#scr .tb{padding:6px;border-bottom:1px solid #333}#scr .tb>*{margin:1px 0}#scr input[type=text]{width:95%}
 #slist{overflow:auto;flex:1}#slist .it{padding:3px 8px;border-bottom:1px solid #1d2026;cursor:pointer}#slist .it:hover{background:#1b2230}#slist .it.sel{background:#243044}
 #sdet{flex:1;overflow:auto;padding:10px 14px}#sdet h2{margin:0 0 4px}#sdet a,#scr a{color:#7cf;cursor:pointer;text-decoration:underline}
@@ -50,11 +51,11 @@
 <label>Y min <input type=number id=a value=-1000> max <input type=number id=b value=1000></label>
 <div class=h>right-drag look · WASD/arrows move · Q/E down/up · Shift fast · wheel = speed · left-drag pan · dbl-click entity = fly to</div>
 <hr><b>Entities</b> <button id=na>all</button> <button id=nn>none</button><div id=names></div></div></div>
-<div id=tabs><button id=tb3 class=on>3D view</button><button id=tbs>Scripts</button></div>
+<div id=tabs><button id=tb3 class=on>3D view</button><button id=tbs>Scripts</button><button id=tbr>Randomizer</button></div>
 <div id=scr><div class=col><div class=tb><input type=text id=sq placeholder="search name, role, or script text">
 <select id=stg><option value="">any role</option></select> <select id=sso><option value=all>all classes<option value=placed>placed in level data<option value=spawned>spawned only<option value=orphan>not placed or spawned</select>
 <div>detail <select id=sdl><option value=0>key actions<option value=1 selected>+ conditions<option value=2>everything</select> <button id=sall>analyse all levels</button></div><div class=dim id=scount></div><div id=smsg></div></div><div id=slist></div></div><div id=sdet></div></div>
-<div id=insp></div><div id=tip></div>
+<div id=rand></div><div id=insp></div><div id=tip></div>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
 <script src="js/three-fallback.js"></script>
-<script type="module" src="js/bootstrap.js?v=step242-standalone-level-project-editability"></script>
+<script type="module" src="js/bootstrap.js?v=step257-totem-redcoin-r2-flag"></script>
