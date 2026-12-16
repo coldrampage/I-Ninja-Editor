@@ -352,6 +352,37 @@ export function installPrefabManager({
     return EC.SrcCtx(g.A, g.B);
   })());
 
+  // 30-22 contains one legacy LogTurretTotemPole instance whose R0=1 selects
+  // the long model with a log base. New copies should select the common
+  // standalone model by clearing R0, but must leave R1 and R2 alone. In
+  // particular, R2 is the Red Coin spawn flag (0=off, 1=on), so normalising
+  // the model must never turn a normal pole into a Red Coin spawner.
+  // Resolve effective registers from source bytes, source project overrides
+  // and incoming copy overrides before applying this one legacy-model fix.
+  function normaliseCopiedTotemPoleRegs(record) {
+    const incoming = { ...(record && record.regs || {}) };
+    if (!record || !record.from || !record.from.w || !Number.isInteger(Number(record.from.i))) return incoming;
+    const entity = srcEnt(record);
+    if (!entity || entity.n !== 'LogTurretTotemPole') return incoming;
+    try {
+      const S = srcCtx(record.from.w), instance = S.w.instances[Number(record.from.i)];
+      const cls = instance && S.w.classes[instance.cls];
+      if (!instance || !cls || cls.ninit < 3) return incoming;
+      const values = Array.from({ length: 3 }, (_, register) => S.U(instance.init + register * 4) >>> 0);
+      const sourceProject = ((getProject().wads || {})[record.from.w] || {}).mods || {};
+      for (const [register, value] of Object.entries(sourceProject[String(record.from.i)]?.regs || {})) {
+        if (+register >= 0 && +register < 3) values[+register] = Number(value) >>> 0;
+      }
+      for (const [register, value] of Object.entries(incoming)) {
+        if (+register >= 0 && +register < 3) values[+register] = Number(value) >>> 0;
+      }
+      if (values[0] === 1 && values[1] === 0 && values[2] === 0) {
+        return { ...incoming, '0': 0 };
+      }
+    } catch (_) { /* Leave an unreadable source's incoming registers unchanged. */ }
+    return incoming;
+  }
+
   // Dry-run the actual class transplant so the UI can say whether a prefab
   // and its dependencies can be introduced into the target level.
   function tryClass(tw, w, name) {
@@ -1229,7 +1260,7 @@ export function installPrefabManager({
         from: { ...node.from },
         p: at.map((v, k) => r3(v + (node.offset[k] || 0))),
         dy: node.dy || 0, dp: node.dp || 0, dr: node.dr || 0,
-        regs: { ...(node.regs || {}) }, trigger: cloneTrigger(node.trigger), path: clonePath(node.path), pathMap: clonePathMap(node.pathMap),
+        regs: normaliseCopiedTotemPoleRegs({ from: node.from, regs: node.regs }), trigger: cloneTrigger(node.trigger), path: clonePath(node.path), pathMap: clonePathMap(node.pathMap),
         id: ++id, lk: [], namedCompanion: !!node.named, namedVia: node.named ? node.namedVia || null : null
       };
       recs.push(record);
@@ -1263,9 +1294,9 @@ export function installPrefabManager({
     const deep = options.deep === undefined
       ? !!(Viewer.$('ed_deep') && Viewer.$('ed_deep').checked)
       : !!options.deep;
-    if (!deep) { stampAddedRecord(tw, a); P.adds.push(a); return base; }
+    if (!deep) { a.regs = normaliseCopiedTotemPoleRegs(a); stampAddedRecord(tw, a); P.adds.push(a); return base; }
     const tree = linkTree(a.from.w, a.from.i);
-    if (tree.length < 2) { stampAddedRecord(tw, a); P.adds.push(a); return base; }
+    if (tree.length < 2) { a.regs = normaliseCopiedTotemPoleRegs(a); stampAddedRecord(tw, a); P.adds.push(a); return base; }
     const L = srcLinks(a.from.w);
     const pos = n => {
       const o = L.ins + tree[n].i * 0x3c;
@@ -1279,7 +1310,7 @@ export function installPrefabManager({
         from: { w: a.from.w, i: t.i },
         p: n ? a.p.map((v, k) => r3(v + p[k] - root[k])) : a.p,
         dy: n ? 0 : a.dy, dp: n ? 0 : (a.dp || 0), dr: n ? 0 : (a.dr || 0),
-        regs: n ? {} : { ...a.regs },
+        regs: normaliseCopiedTotemPoleRegs({ from: { w: a.from.w, i: t.i }, regs: n ? {} : a.regs }),
         trigger: n ? cloneTrigger((((getProject().wads || {})[a.from.w] || {}).mods || {})[t.i]?.trigger) : cloneTrigger(a.trigger),
         path: n ? clonePath((((getProject().wads || {})[a.from.w] || {}).mods || {})[t.i]?.path) : clonePath(a.path),
         pathMap: n ? clonePathMap((((getProject().wads || {})[a.from.w] || {}).mods || {})[t.i]?.pathMap) : clonePathMap(a.pathMap),

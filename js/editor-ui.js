@@ -3,20 +3,22 @@
 import {
   parseVol, readWad, r2, siWad, instances, fixups
 } from './vol-core.js?v=step216-bundle-textures-1024';
-import { EC } from './editor-core.js?v=step232-breakable-class-models';
+import { EC } from './editor-core.js?v=step249-enemy-register-resize';
 import { IA } from './strat-assembler.js?v=step231-duplicate-class-null-fix';
-import { Viewer, setTriggerOverlayRender, setPathOverlayRender } from './viewer.js?v=step242-standalone-project-editability';
-import { installModelEditor } from './models-panel.js?v=step238-nonvisual-appearance-policy';
+import { Viewer, setTriggerOverlayRender, setPathOverlayRender } from './viewer.js?v=step247-mission-randomizer';
+import { installModelEditor } from './models-panel.js?v=step247-mission-randomizer';
 import { installLevelModelPanel } from './level-models.js?v=step242-standalone-project-editability';
 import { installScriptEditor } from './script-editor.js?v=step227-script-sound-import';
 import { installTexturePanel } from './textures-panel.js?v=step216-bundle-textures-1024';
 import { installSoundPanel } from './sounds-panel.js?v=step229-sound-panel';
 import { installTintUi } from './class-tint.js';
 import { installPlayableCharacterPanel, discoverPlayableCharacterTargets, patchPlayableCharacterWad, DEFAULT_PLAYABLE_CHARACTER, NATIVE_NPC_PROFILES } from './playable-character.js?v=step242-standalone-project-editability';
-import { installProjectManager } from './project-manager.js?v=step242-standalone-level-project-editability';
+import { installProjectManager } from './project-manager.js?v=step250-class-import-retention';
 import { verifyPatchBaseArchives, MAX_PATCH_FILE_BYTES } from './patch-format.js?v=step240-distributable-patch-import';
-import { installEntityEditor } from './entity-editor.js?v=step237-live-duplicate-class-names';
-import { installPrefabManager } from './prefabs.js?v=step242-standalone-project-editability';
+import { installEntityEditor } from './entity-editor.js?v=step247-mission-randomizer';
+import { installMissionRandomizer } from './mission-randomizer.js?v=step253-setnextarea-hunt-preserve';
+import { installReplayObjectiveRandomizer } from './replay-objective-randomizer.js?v=step257-totem-redcoin-r2-flag';
+import { installPrefabManager } from './prefabs.js?v=step257-totem-redcoin-r2-flag';
 import { findLoadedSourceWad, missingSourceWads, sourceArchivePrompt } from './source-archive-policy.js?v=step241-prefab-source-archive-fallback';
 
 // Shared viewer state is accessed only through the imported Viewer API. No viewer
@@ -32,6 +34,8 @@ const AVL_CACHE_LIMIT=192*1024*1024;let avlCacheBytes=0,avlClock=0;
 function evictAvlCache(exceptKey){while(avlCacheBytes>AVL_CACHE_LIMIT){let oldestKey=null,oldest=null;for(const[k,a]of Object.entries(AVLS))if(k!==exceptKey&&a.buf&&(!oldest||((a.lastUse||0)<(oldest.lastUse||0)))){oldestKey=k;oldest=a}if(!oldest)break;avlCacheBytes=Math.max(0,avlCacheBytes-oldest.buf.byteLength);oldest.buf=null;oldest.list=null;oldest.lastUse=0}}
 function clearAvlCache(){for(const a of Object.values(AVLS)){a.buf=null;a.list=null;a.loading=null;a.lastUse=0}AVLS={};avlCacheBytes=0;WC={}}
 let resetModelCaches=()=>{},buildScriptWadsFp=()=>({}),edUpdate=()=>{},rec=()=>null,ground=()=>null,srcEnt=()=>null;
+let missionRandomizer=null;
+let replayObjectiveRandomizer=null;
 
 // Create the editor panel before installing feature handlers. The entity editor
 // owns the live inspector contents, while this coordinator owns the shared
@@ -340,7 +344,7 @@ function put(e,m){const B=base(e),d=m.d||[0,0,0],dy=m.dy||0,dp=m.dp||0,dr=m.dr||
  if(e.pathbox&&e.path&&e.path.length>=2){const a=e.path[0],b=e.path[1];e.b=[0,1,2].map(k=>Math.min(a[k],b[k])).concat([0,1,2].map(k=>Math.max(a[k],b[k])));}
  e.r=B.r+dy;if(B.q){const g2=x=>x/4096*2*Math.PI,ay=g2(dy),ap=g2(dp),ar=g2(dr);e.q=qm(qm([0,Math.sin(ay/2),0,Math.cos(ay/2)],B.q),qm([Math.sin(ap/2),0,0,Math.cos(ap/2)],[0,0,Math.sin(ar/2),Math.cos(ar/2)]))}
  e.params=e.params.map((p,k)=>m.regs&&m.regs[k]!==undefined&&!p.s?{...p,v:m.regs[k]>>>0}:{...p,v:B.pv[k]})}
-const unzero=m=>m.d.some(x=>x)||m.dy||m.dp||m.dr||Object.keys(m.regs||{}).length||(m.lk&&m.lk.length)||Object.keys(m.texts||{}).length||Object.keys(m.sounds||{}).length||!!m.trigger||!!m.path||!!m.classAlias||!!m.classClone;
+const unzero=m=>m.d.some(x=>x)||m.dy||m.dp||m.dr||Object.keys(m.regs||{}).length||(m.lk&&m.lk.length)||Object.keys(m.texts||{}).length||Object.keys(m.sounds||{}).length||!!m.trigger||!!m.path||!!m.classAlias||!!m.classClone||!!m.replayObjective;
 // Shared project status and removed-entity restoration UI. These stayed in the
 // coordinator when entity editing moved into entity-editor.js because Models
 // and Entity Editor both use them.
@@ -424,7 +428,7 @@ const soundPanel=installSoundPanel({Viewer,EC,getProject:()=>PRJ,getWad,volOf,av
 const levelModelPanel=installLevelModelPanel({Viewer,THREE:globalThis.THREE,getProject:()=>PRJ,setProject:j=>{PRJ=j},EC,getWad});
 levelModelPanel.syncFromProject();
 if(typeof Viewer.subscribeFilesChanged==='function')Viewer.subscribeFilesChanged(()=>{WC={};prefabManager.resetCaches();resetModelCaches()});
-const projectManager=installProjectManager({Viewer,EC,IA,getProject:()=>PRJ,setProject:j=>{PRJ=j},isVol,getWad,volOf,getVolName:()=>volName,loadedVols,buildScriptWadsFp,sndPlan,avlLoad,avlOk,vbase,getAvl:v=>AVLS[vbase(v)],sourceClass:prefabManager.sourceClass,ensureProjectDependencies:ensureProjectDependencyArchives,ensurePatchBaseArchives,unzero,playableCharacterProfiles:NATIVE_NPC_PROFILES,playableCharacter:{discoverTargets:config=>discoverPlayableCharacterTargets({Viewer,getWad,config}),patchWad:args=>patchPlayableCharacterWad({...args,getWad,EC})},onProjectLoaded:()=>{prefabManager.renderFavorites(false);texturePanel.syncAll();soundPanel.syncFromProject();levelModelPanel.syncFromProject();playableCharacterPanel.syncFromProject()}});
+const projectManager=installProjectManager({Viewer,EC,IA,getProject:()=>PRJ,setProject:j=>{PRJ=j},isVol,getWad,volOf,getVolName:()=>volName,loadedVols,buildScriptWadsFp,sndPlan,avlLoad,avlOk,vbase,getAvl:v=>AVLS[vbase(v)],sourceClass:prefabManager.sourceClass,ensureProjectDependencies:ensureProjectDependencyArchives,ensurePatchBaseArchives,unzero,playableCharacterProfiles:NATIVE_NPC_PROFILES,playableCharacter:{discoverTargets:config=>discoverPlayableCharacterTargets({Viewer,getWad,config}),patchWad:args=>patchPlayableCharacterWad({...args,getWad,EC})},onProjectLoaded:()=>{prefabManager.renderFavorites(false);texturePanel.syncAll();soundPanel.syncFromProject();levelModelPanel.syncFromProject();playableCharacterPanel.syncFromProject();if(missionRandomizer)missionRandomizer.reset();if(replayObjectiveRandomizer)replayObjectiveRandomizer.reset()}});
 
 const entityEditor=installEntityEditor({
   Viewer,EC,getProject:()=>PRJ,wadOf,getWad,WS,base,put,unzero,srcEnt,
@@ -434,6 +438,8 @@ const entityEditor=installEntityEditor({
 edUpdate=entityEditor.update;
 rec=entityEditor.rec;
 ground=entityEditor.ground;
+missionRandomizer=installMissionRandomizer({Viewer,EC,getProject:()=>PRJ,getWad,summary,ensureClass:prefabManager.ensureClass,invalidateClassChecks:prefabManager.invalidateChecks,avlOk});
+replayObjectiveRandomizer=installReplayObjectiveRandomizer({Viewer,EC,getProject:()=>PRJ,getWad,getMissionScan:()=>missionRandomizer&&missionRandomizer.scanResult,summary,ensureClass:prefabManager.ensureClass,invalidateClassChecks:prefabManager.invalidateChecks,avlOk});
 const tintUi=installTintUi({Viewer,getProject:()=>PRJ,getWad,wadOf,rec:q=>rec(q),onChange:()=>{}});
 const oeu=edUpdate;edUpdate=function(){oeu();try{prefabManager.injectMoveControl()}catch(e){console.error(e)}try{tintUi.inject()}catch(e){console.error(e)}};
 Viewer.setScriptSelectionChanged(()=>edUpdate());

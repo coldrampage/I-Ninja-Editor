@@ -6,14 +6,43 @@ import {
 import { previewFrameIndex, previewUvOffset, previewUvRotation } from './material-preview.js?v=step233-uv-rotation-direction';
 
 const $=id=>document.getElementById(id),cv=$('gl'),lc=$('lbl'),lg=lc.getContext('2d');
-const renderer=new THREE.WebGLRenderer({canvas:cv,antialias:true}),scene=new THREE.Scene();scene.background=new THREE.Color(0x14161a);
+const renderer=new THREE.WebGLRenderer({canvas:cv,antialias:true}),scene=new THREE.Scene(),skyScene=new THREE.Scene(),defaultBackground=new THREE.Color(0x14161a);scene.background=defaultBackground;renderer.setClearColor(defaultBackground,1);
+let skyEnvironmentRoot=null,skyEnvironmentMeta=null;
 const camera=new THREE.PerspectiveCamera(70,1,.5,5000);camera.rotation.order='YXZ';
 const root=new THREE.Group();scene.add(root);
 const clipMax=new THREE.Plane(new THREE.Vector3(0,-1,0),1000),clipMin=new THREE.Plane(new THREE.Vector3(0,1,0),1000);
 renderer.clippingPlanes=[clipMax,clipMin];
-let SCR={classes:{},levels:{},keys:{}},sel=null,mdown=null,tab='3d',scriptSelectionChanged=null;
+let SCR={classes:{},levels:{},keys:{}},sel=null,selectedEntities=[],mdown=null,tab='3d',scriptSelectionChanged=null;
 const esc=t=>String(t).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 const displayName=e=>String(e&&e.displayName||e&&e.n||'');
+const entityKey=e=>!e?null:(e.customModel&&e.customModelId!=null?'custom|'+String(e.L)+'|'+String(e.customModelId):String(e.L)+'#'+String(e.i));
+function setSelection(items,primary=null){
+ const unique=[],seen=new Set();
+ for(const item of Array.isArray(items)?items:(items?[items]:[])){
+  const key=entityKey(item);if(!key||seen.has(key))continue;
+  const current=all.find(candidate=>entityKey(candidate)===key)||item;
+  if(unique.length&&current.L!==unique[0].L)continue;
+  seen.add(key);unique.push(current);
+ }
+ selectedEntities=unique;
+ const preferred=primary&&entityKey(primary);
+ sel=preferred?unique.find(item=>entityKey(item)===preferred)||unique[unique.length-1]||null:(unique[unique.length-1]||null);
+ return selectedEntities.slice();
+}
+function toggleSelection(item){
+ if(!item)return selectedEntities.slice();
+ if(selectedEntities.length&&item.L!==selectedEntities[0].L)return setSelection([item],item);
+ const key=entityKey(item),index=selectedEntities.findIndex(candidate=>entityKey(candidate)===key);
+ if(index>=0){const next=selectedEntities.filter((_,i)=>i!==index);return setSelection(next,next[next.length-1]||null)}
+ return setSelection([...selectedEntities,item],item);
+}
+function rebindSelection(){
+ if(!selectedEntities.length){sel=null;return}
+ const primaryKey=entityKey(sel),byId=new Map(all.map(item=>[entityKey(item),item]));
+ const rebound=selectedEntities.map(item=>byId.get(entityKey(item))).filter(Boolean);
+ const primary=primaryKey&&byId.get(primaryKey);
+ setSelection(rebound,primary||rebound[rebound.length-1]||null);
+}
 const escAttr=t=>String(t).replace(/[&<>\"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',"'":'&#39;'}[c]));
 function scr(e){if(!SCR)return null;const x=SCR.levels[e.L]&&SCR.levels[e.L][e.i];if(!x)return null;const c=SCR.classes[x.k];return c?{c,r:x.r,l:x.l}:null}
 const byKey=()=>{const m={};for(const e of all)m[e.L+'#'+e.i]=e;return m};
@@ -53,6 +82,18 @@ export function setTriggerOverlayRender(callback){
 }
 export function setPathOverlayRender(callback){
  pathOverlayRender=typeof callback==='function'?callback:null;
+}
+// A selected CustomSkydome is rendered in its own pass, centred on the camera.
+// This mirrors the game's camera-following sky behaviour without making the sky
+// part of the editable level geometry or subject to the level's vertical clip planes.
+function setSkyEnvironment(group,metadata=null){
+ if(skyEnvironmentRoot)skyScene.remove(skyEnvironmentRoot);
+ skyEnvironmentRoot=group&&typeof group.traverse==='function'?group:null;
+ skyEnvironmentMeta=skyEnvironmentRoot?(metadata&&typeof metadata==='object'?{...metadata}:{}):null;
+ if(skyEnvironmentRoot){skyEnvironmentRoot.userData={...(skyEnvironmentRoot.userData||{}),editorSkyEnvironment:true,skyMetadata:skyEnvironmentMeta};skyScene.add(skyEnvironmentRoot);scene.background=null;}
+ else scene.background=defaultBackground;
+ need=true;
+ return !!skyEnvironmentRoot;
 }
 
 let yaw=0,pitch=-.6,speed=60,mz=-1;const keys={};
@@ -184,7 +225,7 @@ function frameBounds(b){if(!Array.isArray(b)||b.length!==6||!b.every(Number.isFi
 function fit(){const b=boundsAll();if(!b)return;frameBounds(b)}
 function topView(){const b=boundsAll();if(!b)return;const c=gworld([(b[0]+b[3])/2,(b[1]+b[4])/2,(b[2]+b[5])/2]),sz=Math.max(b[3]-b[0],b[5]-b[2],10);
  camera.position.set(c.x,b[4]+sz*.9,c.z);pitch=-Math.PI/2+.001;yaw=0;setCam()}
-function refresh(){const base=D.flatMap(l=>l.ents.filter(e=>!e.projectPreviewHidden).map(e=>({...e,L:l.id})));let extra=[];if(extraEntityProvider){try{extra=extraEntityProvider()||[]}catch(e){console.error('extra entity provider failed',e)}}all=base.concat(extra);const names={};all.forEach(e=>{const n=displayName(e);names[n]=(names[n]||0)+1});
+function refresh(){const base=D.flatMap(l=>l.ents.filter(e=>!e.projectPreviewHidden).map(e=>({...e,L:l.id})));let extra=[];if(extraEntityProvider){try{extra=extraEntityProvider()||[]}catch(e){console.error('extra entity provider failed',e)}}all=base.concat(extra);rebindSelection();const names={};all.forEach(e=>{const n=displayName(e);names[n]=(names[n]||0)+1});
  const old=show;show={};for(const n in names){const inheritsSourceVisibility=all.some(e=>displayName(e)==n&&Object.prototype.hasOwnProperty.call(old,e.n)&&old[e.n]);show[n]=n in old?old[n]:(inheritsSourceVisibility||all.some(e=>displayName(e)==n&&e.customModel)||all.some(e=>displayName(e)==n&&e.b)||/Start|Check|Stream|Door|NextArea/.test(n)||all.some(e=>displayName(e)==n&&/Start|Check|Stream|Door|NextArea/.test(e.n||'')));}
  $('ctl').style.display='';const tip=n=>{const e=all.find(q=>displayName(q)==n&&scr(q));if(!e)return'';const c=scr(e).c;return ' title="'+esc(c.tags.join(', ')+'\n'+fill(e,scr(e),c.brief)).replace(/"/g,'&quot;')+'"'};
  $('names').innerHTML=Object.keys(names).sort().map(n=>'<label style="color:'+col(n)+'"'+tip(n)+'><input type=checkbox data-n="'+n+'"'+(show[n]?' checked':'')+'> '+n+' ('+names[n]+')</label>').join('');
@@ -274,7 +315,7 @@ function decodeArchiveLevel(id,L=levels[id]){
 function openProjectPreviewLevel(id,options={}){
  id=String(id||'').trim();
  if(!projectPreviewLevels.has(id)||!isProjectPreviewOnlyLevel(id)||!levels[id]?.LCS?.projectPreviewTarget)return false;
- clearScene();D=[];sel=null;inspect(null);
+ clearScene();D=[];setSelection([]);inspect(null);
  const lv=decodeArchiveLevel(id,levels[id]),visible=options.visibleClasses==null?null:new Set(options.visibleClasses);
  if(visible)for(const entity of lv.ents)entity.projectPreviewHidden=!visible.has(entity.n);
  lv.projectPreviewLevel=true;D.push(lv);buildLevel(id,lv);refresh();fit();notifyLoadedLevelsChanged();
@@ -338,8 +379,8 @@ function sendsOf(k){let r=sendsCache.get(k);if(r)return r;r=[];const seen=new Se
   if(!seen.has(key)){seen.add(key);r.push(x)}}
  sendsCache.set(k,r);return r}
 function analyseLevel(id){if(SCR.levels[id])return;const L=levels[id];if(!L||!L.LCS)return;const w=readWad(L.LCS.buf,L.LCS),r=analyseStrats(w[0],w[1],SCR.classes);if(r){SCR.levels[id]=r;SCR.keys[id]=r.keys}}
-function showTab(t){tab=t;$('scr').style.display=t==='scr'?'flex':'none';$('tb3').classList.toggle('on',t==='3d');$('tbs').classList.toggle('on',t==='scr');
- if(t==='scr'){$('insp').style.display='none';$('sdl').value=$('dl').value;scrBuild()}else inspect(sel)}
+function showTab(t){tab=t;$('scr').style.display=t==='scr'?'flex':'none';$('rand').style.display=t==='rand'?'block':'none';$('tb3').classList.toggle('on',t==='3d');$('tbs').classList.toggle('on',t==='scr');$('tbr').classList.toggle('on',t==='rand');
+ if(t==='scr'){$('insp').style.display='none';$('sdl').value=$('dl').value;scrBuild()}else if(t==='rand'){$('insp').style.display='none'}else inspect(sel)}
 function scrIndex(){const by={},rev={};
  for(const id of Object.keys(SCR.levels).sort()){const lv=SCR.levels[id],keys=(SCR.keys[id])||[...new Set(lv.filter(Boolean).map(x=>x.k))],placed={};
   lv.forEach((x,i)=>{if(x)(placed[x.k]=placed[x.k]||[]).push(i)});
@@ -394,7 +435,7 @@ function scrDetail(){const P=$('sdet'),g=scrIx&&scrIx.by[scrSel];if(!g){P.innerH
  for(const hd of c.handlers.concat(c.subs)){const t=fl(hd.t[lv]);h+='<details data-id="'+hd.id+'"'+(hd.id==='entry'||c.handlers.length<3?' open':'')+'><summary>'+esc(hd.id)+' &mdash; '+esc(hd.on)+'</summary><pre>'+(t.trim()?linkText(t):'<span class=dim>(nothing at this detail level)</span>')+'</pre></details>'}
  h+='<div class=dim>Native names are the PS2 catalog names carried over by index; treat non-Strat/Wad/Math/Anim names as hints. @k = initial register k of the instance.</div>';P.innerHTML=h;notifyScriptSelectionChanged()}
 function goEnt(k){showTab('3d');if(byKey()[k])goto_(k);else $('st').textContent='level '+k.split('#')[0]+' is not loaded in the 3D view - load it to see this entity'}
-$('tb3').onclick=()=>showTab('3d');$('tbs').onclick=()=>showTab('scr');
+$('tb3').onclick=()=>showTab('3d');$('tbs').onclick=()=>showTab('scr');$('tbr').onclick=()=>showTab('rand');
 $('sq').oninput=scrBuild;$('stg').onchange=scrBuild;$('sso').onchange=scrBuild;
 $('sdl').onchange=()=>{$('dl').value=$('sdl').value;scrDetail()};
 $('sall').onclick=async()=>{const ids=Object.keys(levels).sort();if(!ids.length){$('scount').textContent='open a .vol first';return}
@@ -422,7 +463,7 @@ addEventListener('keydown',e=>{if(isField(e.target))return;keys[e.code]=true;
 addEventListener('keyup',e=>{keys[e.code]=false});addEventListener('blur',()=>{for(const k in keys)keys[k]=false});
 cv.addEventListener('contextmenu',e=>e.preventDefault());
 cv.onmousedown=e=>{drag={x:e.clientX,y:e.clientY,b:e.button};mdown={x:e.clientX,y:e.clientY,b:e.button}};
-window.onmouseup=e=>{if(mdown&&mdown.b==0&&Math.hypot(e.clientX-mdown.x,e.clientY-mdown.y)<4&&e.target===cv){const q=nearest(e.clientX,e.clientY);sel=q||null;inspect(sel);need=true}mdown=null;drag=null};
+window.onmouseup=e=>{if(mdown&&mdown.b==0&&Math.hypot(e.clientX-mdown.x,e.clientY-mdown.y)<4&&e.target===cv){const q=nearest(e.clientX,e.clientY),multi=!!(e.ctrlKey||e.metaKey);if(q){if(multi)toggleSelection(q);else setSelection([q],q)}else if(!multi)setSelection([]);inspect(sel);need=true}mdown=null;drag=null};
 cv.onwheel=e=>{e.preventDefault();const v=+$('sp').value+(e.deltaY<0?.08:-.08);$('sp').value=Math.max(-1,Math.min(3,v));applyView()};
 function project(p){const v=gworld(p).project(camera);return{x:(v.x+1)/2*innerWidth,y:(1-v.y)/2*innerHeight,z:v.z}}
 function nearest(mx,my){let best=null,bd=14;for(const q of all){if(!shown(q))continue;const s=project(q.p);if(s.z>1||s.z<-1)continue;const d=Math.hypot(s.x-mx,s.y-my);if(d<bd){bd=d;best=q}}return best}
@@ -446,15 +487,20 @@ function inspect(q){const P=$('insp');if(!q){P.style.display='none';return}const
   for(const hd of c.handlers.concat(c.subs)){const t=fill(q,s,hd.t[lv]);h+='<details data-id="'+hd.id+'"'+(hd.id=='entry'||c.handlers.length<3?' open':'')+'><summary>'+esc(hd.id)+' &mdash; '+esc(hd.on)+'</summary><pre>'+(t.trim()?linkText(t):'<span class=dim>(nothing at this detail level)</span>')+'</pre></details>'}
   h+='<div class=dim>Native names are the PS2 catalog names carried over by index; treat non-Strat/Wad/Math/Anim names as hints. @k = this instance\'s init register k.</div>'}
  P.innerHTML=h}
-function goto_(k){const q=byKey()[k];if(!q)return;sel=q;inspect(q);camera.position.copy(gworld(q.p)).addScaledVector(fwd(),-Math.max(15,Math.sqrt(q.r)||15));need=true}
-$('insp').addEventListener('click',e=>{const t=e.target?.closest?.('[data-inspector-close],[data-goto-key]');if(!t)return;if(t.hasAttribute('data-inspector-close')){sel=null;inspect(null);need=true;return}goto_(t.dataset.gotoKey)});
+function goto_(k){const q=byKey()[k];if(!q)return;setSelection([q],q);inspect(q);camera.position.copy(gworld(q.p)).addScaledVector(fwd(),-Math.max(15,Math.sqrt(q.r)||15));need=true}
+$('insp').addEventListener('click',e=>{const t=e.target?.closest?.('[data-inspector-close],[data-goto-key]');if(!t)return;if(t.hasAttribute('data-inspector-close')){setSelection([]);inspect(null);need=true;return}goto_(t.dataset.gotoKey)});
 function tipUpdate(){const c=ggame(camera.position),q=hov;
  $('tip').textContent='cam '+c.map(v=>v.toFixed(1)).join(', ')+'  speed '+speed.toFixed(1)+
   (q?'\n'+displayName(q)+(q.to?' \u2192 '+q.to:'')+'  ['+q.L+' #'+q.i+']\npos '+q.p.join(', ')+'\nyaw '+(q.r/4096*360).toFixed(0)+'\u00b0'+(q.params&&q.params.length?'\nregs '+q.params.slice(0,8).map(fmtP).join('  '):'')+(q.path?'\npath '+q.path.length+' nodes':'')+(()=>{const s=scr(q);if(!s)return'';let o='\n\u2500 '+s.c.tags.join(' \u00b7 ');for(const l of wrap(fill(q,s,s.c.brief),64).slice(0,4))o+='\n  '+l;
  s.r.slice(0,8).forEach((v,k)=>{o+='\n  r'+k+' = '+regTxt(q,s,k)+((s.c.roles[k]||{}).note?'   ('+s.c.roles[k].note.split(',')[0]+')':'')});return o+'\n  (click for full script)'})()+(q.b?'\nshape '+(q.pathbox?'path box, '+(q.xzOnly?'XZ only':'3D'):(['box, XZ only','box','cylinder, infinite','cylinder','sphere','polygon, XZ only','polygon'][q.shape]||'?')+(q.poly?', '+q.poly.length/3+' verts':'')+' (type '+q.shape+')')+'\nbox '+q.b.join(', ')+'\nsize '+[0,1,2].map(i=>(q.b[i+3]-q.b[i]).toFixed(1)).join(' x '):''):'')}
-function selOverlay(){if(!sel)return;const a=project(sel.p);lg.strokeStyle='#ff0';lg.lineWidth=2;lg.beginPath();lg.arc(a.x,a.y,10,0,6.3);lg.stroke();
- const s=scr(sel),B=byKey();if(s)for(const[,t]of s.l){const o=B[sel.L+'#'+t];if(!o)continue;const b=project(o.p);lg.strokeStyle='#0ff';lg.beginPath();lg.moveTo(a.x,a.y);lg.lineTo(b.x,b.y);lg.stroke();lg.beginPath();lg.arc(b.x,b.y,7,0,6.3);lg.stroke()}
- for(const o of all){const t=scr(o);if(t&&o.L==sel.L&&t.l.some(x=>x[1]==sel.i)){const b=project(o.p);lg.strokeStyle='#f80';lg.beginPath();lg.moveTo(b.x,b.y);lg.lineTo(a.x,a.y);lg.stroke();lg.beginPath();lg.arc(b.x,b.y,7,0,6.3);lg.stroke()}}}
+function selOverlay(){
+ if(!selectedEntities.length)return;
+ for(const item of selectedEntities){const a=project(item.p);lg.strokeStyle=item===sel?'#ff0':'#45e4ff';lg.lineWidth=item===sel?2.5:2;lg.beginPath();lg.arc(a.x,a.y,item===sel?11:9,0,6.3);lg.stroke()}
+ if(!sel)return;
+ const a=project(sel.p),s=scr(sel),B=byKey();
+ if(s)for(const[,t]of s.l){const o=B[sel.L+'#'+t];if(!o)continue;const b=project(o.p);lg.strokeStyle='#0ff';lg.beginPath();lg.moveTo(a.x,a.y);lg.lineTo(b.x,b.y);lg.stroke();lg.beginPath();lg.arc(b.x,b.y,7,0,6.3);lg.stroke()}
+ for(const o of all){const t=scr(o);if(t&&o.L==sel.L&&t.l.some(x=>x[1]==sel.i)){const b=project(o.p);lg.strokeStyle='#f80';lg.beginPath();lg.moveTo(b.x,b.y);lg.lineTo(a.x,a.y);lg.stroke();lg.beginPath();lg.arc(b.x,b.y,7,0,6.3);lg.stroke()}}
+}
 function labels(){lg.clearRect(0,0,lc.width,lc.height);selOverlay();if(typeof triggerOverlayRender==='function'&&sel){try{triggerOverlayRender({ctx:lg,project,selected:sel})}catch(e){console.error('trigger overlay render failed',e)}}if(typeof pathOverlayRender==='function'&&sel){try{pathOverlayRender({ctx:lg,project,selected:sel})}catch(e){console.error('path overlay render failed',e)}}if(!$('l').checked||!all.length)return;const md=+$('ld').value||250,cp=camera.position,L=[];
  for(const q of all){if(!shown(q))continue;const w=gworld(q.p),d=w.distanceTo(cp);if(d>md)continue;const s=w.project(camera);if(s.z>1||s.z<-1)continue;
   const x=(s.x+1)/2*innerWidth,y=(1-s.y)/2*innerHeight;if(x<0||y<0||x>innerWidth||y>innerHeight)continue;L.push([d,x,y,displayName(q)+(q.to?' \u2192 '+q.to:'')+(()=>{if(!$('ls').checked)return'';const s=scr(q);if(!s)return'';const t=fill(q,s,s.c.brief);return' \u2014 '+(t.length>70?t.slice(0,68)+'\u2026':t)})()])}
@@ -467,7 +513,14 @@ function tick(t){const dt=Math.min(.1,(t-last)/1000);last=t;
   camera.position.addScaledVector(fwd(),f*k).addScaledVector(r,s*k);camera.position.y+=u*k;need=true}
  if(updateMaterialPreviews(t))need=true;
  if(typeof entityOverlayUpdater==='function'){try{if(entityOverlayUpdater(t))need=true}catch(e){console.error('entity overlay update failed',e)}}
- if(need){need=false;camera.updateMatrixWorld();renderer.render(scene,camera);labels();tipUpdate()}
+ if(need){need=false;camera.updateMatrixWorld();
+  if(skyEnvironmentRoot){
+   skyEnvironmentRoot.position.copy(camera.position);skyEnvironmentRoot.scale.z=mz;
+   const priorPlanes=renderer.clippingPlanes,priorAutoClear=renderer.autoClear;
+   try{renderer.autoClear=false;renderer.clear(true,true,true);renderer.clippingPlanes=[];renderer.render(skyScene,camera);renderer.clearDepth();renderer.clippingPlanes=priorPlanes;renderer.render(scene,camera)}
+   finally{renderer.clippingPlanes=priorPlanes;renderer.autoClear=priorAutoClear}
+  }else renderer.render(scene,camera);
+  labels();tipUpdate()}
  requestAnimationFrame(tick)}
 rs();camera.position.set(0,50,100);setCam();requestAnimationFrame(tick);
 
@@ -491,6 +544,8 @@ const viewerApiBindings = {
   get subscribeLoadedLevelsChanged() { return subscribeLoadedLevelsChanged; },
   get setExtraEntityProvider() { return setExtraEntityProvider; },
   get setEntityOverlayUpdater() { return setEntityOverlayUpdater; },
+  get setSkyEnvironment() { return setSkyEnvironment; },
+  get skyEnvironment() { return skyEnvironmentMeta; },
   get $() { return $; },
   get D() { return D; }, set D(value) { D = value; notifyLoadedLevelsChanged(); },
   get SCR() { return SCR; }, set SCR(value) { SCR = value; },
@@ -534,8 +589,12 @@ const viewerApiBindings = {
   get scrIx() { return scrIx; }, set scrIx(value) { scrIx = value; },
   get scrSel() { return scrSel; }, set scrSel(value) { scrSel = value; },
   get setScriptSelectionChanged() { return setScriptSelectionChanged; },
+  get showTab() { return showTab; },
   get scrVar() { return scrVar; }, set scrVar(value) { scrVar = value; },
-  get sel() { return sel; }, set sel(value) { sel = value; },
+  get sel() { return sel; }, set sel(value) { setSelection(value?[value]:[],value||null); },
+  get selected() { return selectedEntities; }, set selected(value) { setSelection(value); },
+  get setSelection() { return setSelection; },
+  get toggleSelection() { return toggleSelection; },
   get show() { return show; }, set show(value) { show = value; },
   get shown() { return shown; },
   get tab() { return tab; }, set tab(value) { tab = value; },

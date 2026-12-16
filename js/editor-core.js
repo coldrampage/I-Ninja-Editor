@@ -193,6 +193,10 @@ function patchLcs0(A0,B0,ops,wadName,srcWad,env){
  // ---- 1) in-place edits of existing instances
  const doneNodes=new Set(),doneShapes=new Set();
  for(const[k,m]of Object.entries(ops.mods||{})){const i=+k;if(!(i<nin))throw'instance '+i+' out of range in '+wadName;if(del.has(i))continue;const o=ins+i*INS,dd=m.d||[0,0,0];
+  // A class replacement may change the number of initial registers. Capture
+  // the original class/register count before switching the class pointer so
+  // the new init array can be resized without reading past the old array.
+  const originalClass=U(o+0x28),originalNinit=d.getUint16(originalClass+0x18,true);
   if(m.classAlias){const alias=clsByName(String(m.classAlias));if(alias<0)throw'class alias '+m.classAlias+' does not exist in '+wadName;W(o+0x28,alias);addRel(o+0x28)}
   if(dd.some(x=>x)){for(let a=0;a<3;a++)WF(o+0x10+4*a,F(o+0x10+4*a)+dd[a]);if(!m.trigger)moveShape(U(o+0x34),dd,doneShapes);
    const pn=U(o+0x30);if(pn&&!m.path)for(const n of pathNodes(d,U,pn))if(!doneNodes.has(n)){doneNodes.add(n);for(let a=0;a<3;a++)WF(n+8+4*a,F(n+8+4*a)+dd[a])}}
@@ -200,8 +204,13 @@ function patchLcs0(A0,B0,ops,wadName,srcWad,env){
   if(m.trigger)writeTriggerShape(o,m.trigger,[F(o+0x10),F(o+0x14),F(o+0x18)],U(o+0x34));
   rot(o,m.dy||0,m.dp||0,m.dr||0);
   const rg=Object.entries(m.regs||{}),textEntries=Object.entries(m.texts||{}),initTextEntries=textEntries.filter(([,x])=>x&&typeof x==='object'&&x.ownerKind==='init');
-  if(rg.length||initTextEntries.length){const cp=U(o+0x28),ni=d.getUint16(cp+0x18,true),old=U(o+0x2c),np=alloc(4*Math.max(ni,1));
-   for(let r=0;r<ni;r++){W(np+4*r,U(old+4*r));if(rel.has(old+4*r))addRel(np+4*r)}W(o+0x2c,np);addRel(o+0x2c);
+  const newClass=U(o+0x28),ni=d.getUint16(newClass+0x18,true),old=U(o+0x2c);
+  const classInitResize=!!m.classAlias&&newClass!==originalClass&&ni!==originalNinit;
+  if(rg.length||initTextEntries.length||classInitResize){const np=alloc(4*Math.max(ni,1));
+   // Preserve every register slot shared by the old and new class. Any new
+   // slots are zero-initialised; slots no longer declared by the new class are
+   // intentionally omitted. Relocations follow the copied register values.
+   for(let r=0;r<Math.min(originalNinit,ni);r++){W(np+4*r,U(old+4*r));if(rel.has(old+4*r))addRel(np+4*r)}W(o+0x2c,np);addRel(o+0x2c);
    for(const[r,v]of rg){if(!(+r<ni))throw'register '+r+' out of range';rel.delete(np+4*r);W(np+4*r,v)}
    for(const[slot,edit]of initTextEntries){const rec=edit&&typeof edit==='object'?edit:{owner:old,slot:+slot,value:edit};const dst=np+(+slot-(+rec.owner));writeTextSlot(dst,rec.value,!!rec.allowEmptyPointer)}
   }

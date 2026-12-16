@@ -135,6 +135,7 @@ export function installEntityEditor({
     }
     for (const script of Object.values(project.scripts || {})) inspectEdits(script && script.sounds);
     inspectEdits(clip && clip.sounds);
+    if (clip && clip.group && Array.isArray(clip.items)) for (const item of clip.items) inspectEdits(item && item.sounds);
     for (const id of Object.keys(assets)) if (!used.has(id)) {
       delete assets[id];
       const key = 'custom|' + id, cached = previewCache.get(key);
@@ -404,15 +405,14 @@ export function installEntityEditor({
     return { e, w, m, classClone: m.classClone || null, classAlias: m.classAlias || null };
   }
 
-  function redo(R) {
+  function redo(R, deferRender = false) {
     const PRJ = getProject();
     if (R.custom) {
       const p = R.custom.position || [0, 0, 0], rot = R.custom.rotation || [0, 0, 0];
       R.e.p = p.slice(0, 3); R.e.r = customAngleToBits(180 + (Number(rot[1]) || 0)); R.e.customScale = (R.custom.scale || [1, 1, 1])[0] || 1;
       const half = (180 + (Number(rot[1]) || 0)) * Math.PI / 360;
       R.e.q = [0, Math.sin(half), 0, Math.cos(half)];
-      Viewer.buildEnts(); Viewer.need = true;
-      update();
+      if (!deferRender) { Viewer.buildEnts(); Viewer.need = true; update(); }
       return;
     }
     if (R.add) {
@@ -431,17 +431,30 @@ export function installEntityEditor({
       p: R.e.p, b: R.e.b, poly: R.e.poly, path: R.e.path, shape: R.e.shape, pathbox: R.e.pathbox, xzOnly: R.e.xzOnly,
       r: R.e.r, q: R.e.q, params: R.e.params
     });
-    Viewer.sel = q;
-    Viewer.buildEnts();
-    Viewer.need = true;
-    update();
+    if (!deferRender) {
+      Viewer.buildEnts();
+      Viewer.need = true;
+      update();
+    }
   }
 
-  function setPos(R, p) {
+  function setPos(R, p, deferRender = false) {
+    if (!R) return;
     if (R.custom) R.custom.position = p.map(r3);
     else if (R.add) R.add.p = p.map(r3);
     else R.m.d = p.map((v, k) => r3(v - base(R.e).p[k]));
-    redo(R);
+    redo(R, deferRender);
+  }
+  function setPositionsBatch(items, positionFor) {
+    const list = (items || []).map(item => rec(item)).filter(Boolean);
+    if (!list.length) return 0;
+    for (const R of list) {
+      const next = typeof positionFor === 'function' ? positionFor(R.e, R) : positionFor;
+      if (!Array.isArray(next) || next.length < 3 || !next.slice(0, 3).every(Number.isFinite)) continue;
+      setPos(R, next, true);
+    }
+    Viewer.buildEnts(); Viewer.need = true; update();
+    return list.length;
   }
   function setYaw(R, deg) {
     if (R.custom) { const yaw = ((Number(deg) || 0) % 360 + 360) % 360; R.custom.rotation = [0, r3(yaw), 0]; }
@@ -544,12 +557,163 @@ export function installEntityEditor({
   }
 
   const nudge = (dx, dy, dz) => {
-    if (!Viewer.sel) return;
-    const R = rec(Viewer.sel);
-    if (!R) return;
-    const p = R.e.p;
-    setPos(R, [p[0] + dx, p[1] + dy, p[2] + dz]);
+    const targets = Array.isArray(Viewer.selected) && Viewer.selected.length ? Viewer.selected : (Viewer.sel ? [Viewer.sel] : []);
+    if (!targets.length) return;
+    setPositionsBatch(targets, e => [e.p[0] + dx, e.p[1] + dy, e.p[2] + dz]);
   };
+
+  // Group rotation is an additive yaw offset per object. It deliberately does
+  // not orbit object positions around a group pivot: every member turns by the
+  // same amount while its current position and spacing stay unchanged.
+  function rotateSelectionByAxis(items, deltaDegrees, axis = 'yaw') {
+    const targets = (items || Viewer.selected || []).slice();
+    const delta = Number(deltaDegrees), key = ({ yaw: 'dy', pitch: 'dp', roll: 'dr' })[axis];
+    if (!key) throw new Error('unsupported group rotation axis');
+    if (targets.length < 2 || !Number.isFinite(delta) || Math.abs(delta) < 1e-9) return 0;
+    const records = targets.map(item => rec(item));
+    if (records.some(record => !record)) throw new Error('one of the selected objects is no longer editable');
+    if (axis !== 'yaw' && records.some(record => record.custom)) throw new Error('custom model placements support group yaw only');
+    for (const R of records) {
+      if (R.custom) {
+        const rotation = (R.custom.rotation || [0, 0, 0]).slice();
+        rotation[1] = r3((((Number(rotation[1]) || 0) + delta) % 360 + 360) % 360);
+        R.custom.rotation = rotation;
+      } else {
+        const H = R.add || R.m;
+        H[key] = r3((Number(H[key]) || 0) + delta * 4096 / 360);
+      }
+      redo(R, true);
+    }
+    Viewer.buildEnts(); Viewer.need = true; update();
+    return records.length;
+  }
+
+  function groupRegisterInfo(items) {
+    const targets = (items || []).slice();
+    if (targets.length < 2) return null;
+    const records = targets.map(item => rec(item));
+    if (records.some(record => !record || record.custom)) return null;
+    if (new Set(records.map(record => String(record.e.L))).size !== 1 || new Set(records.map(record => String(record.w))).size !== 1) return null;
+    const type = String(records[0].e.n || '');
+    const sourceWad = record => String(record.add ? record.add.from && record.add.from.w : record.w);
+    const expectedSourceWad = sourceWad(records[0]);
+    const paramCount = (records[0].e.params || []).length;
+    if (!type || records.some(record => String(record.e.n || '') !== type || sourceWad(record) !== expectedSourceWad || (record.e.params || []).length !== paramCount)) return null;
+    const rows = [];
+    for (let k = 0; k < paramCount; k++) {
+      const values = [];
+      let label = '', registerKind = null;
+      let safe = true;
+      for (const R of records) {
+        const p = (R.e.params || [])[k];
+        const H = R.add || R.m;
+        if (!p || p.s != null && String(p.s) !== '' || (H.linkRegs || []).some(index => +index === k) || (H.lk || []).some(link => +link[0] === k)) { safe = false; break; }
+        const SI = Viewer.scr(R.e);
+        if (SI && Array.isArray(SI.l) && SI.l.some(link => +link[0] === k)) { safe = false; break; }
+        const role = SI && SI.c && SI.c.roles && SI.c.roles[k] || {}, kind = role.ty || 'raw';
+        if (registerKind == null) registerKind = kind; else if (registerKind !== kind) { safe = false; break; }
+        // Do not expose pointer-backed data, text, sound, or resource handles as
+        // bulk numeric fields. This panel edits only scalar instance registers.
+        const source = R.add ? R.add.from : { w: R.w, i: R.e.i };
+        const ctx = source && dataContext(source.w), sourceInst = ctx && ctx.S && ctx.S.w && ctx.S.w.instances[source.i];
+        if (ctx && sourceInst && ctx.S.w.rel.has(sourceInst.init + 4 * k)) { safe = false; break; }
+        const value = Object.prototype.hasOwnProperty.call(H.regs || {}, k) ? Number(H.regs[k]) : Number(p.v);
+        if (!Number.isFinite(value)) { safe = false; break; }
+        values.push(value >>> 0);
+        if (!label) {
+          label = role && role.note ? String(role.note) : '';
+        }
+      }
+      if (!safe || values.length !== records.length) continue;
+      rows.push({ index: k, label, kind: registerKind || 'raw', value: values.every(value => value === values[0]) ? values[0] : null, mixed: !values.every(value => value === values[0]) });
+    }
+    return { type, rows, count: records.length };
+  }
+
+  function applyGroupRegister(items, index, value) {
+    const info = groupRegisterInfo(items);
+    const k = Number(index), raw = Number(value);
+    if (String(value ?? '').trim() === '' || !Number.isInteger(k)) throw new Error('enter a register index and value');
+    if (!info || !info.rows.some(row => row.index === k)) throw new Error('register is not a shared scalar register for this selection');
+    if (!Number.isInteger(raw) || raw < 0 || raw > 0xffffffff) throw new Error('register value must be an unsigned 32-bit integer');
+    const records = items.map(item => rec(item));
+    for (const R of records) {
+      const H = R.add || R.m;
+      H.regs = H.regs || {};
+      H.regs[k] = raw >>> 0;
+      if (R.e.n === 'Sensei_MissionSelect' && [3, 4, 6, 7].includes(k)) syncMissionScoreText(R);
+      redo(R, true);
+    }
+    Viewer.buildEnts(); Viewer.need = true; update(); summary();
+    if (Viewer.$('ed_sum')) Viewer.$('ed_sum').textContent = 'set register r' + k + ' to ' + (raw >>> 0) + ' on ' + records.length + ' ' + info.type + ' object(s)';
+    return records.length;
+  }
+
+  function deleteGroupSelection(items) {
+    const targets = (items || Viewer.selected || []).slice();
+    if (targets.length < 2) return false;
+    const records = targets.map(item => rec(item));
+    if (records.some(record => !record)) throw new Error('one of the selected objects is no longer editable');
+    const levelIds = new Set(targets.map(item => String(item.L)));
+    if (levelIds.size !== 1) throw new Error('group deletion is restricted to one level');
+    const wad = records[0].w, P = WS(wad), adds = P.adds || [];
+    if (records.some(record => record.w !== wad)) throw new Error('group deletion cannot span archive targets');
+    const selectedBase = new Set(records.filter(R => !R.custom && !R.add).map(R => +R.e.i));
+    const selectedAddIds = new Set(records.filter(R => R.add && R.add.id != null).map(R => String(R.add.id)));
+    const selectedAddIndexes = new Set(records.filter(R => R.add).map(R => adds.indexOf(R.add)).filter(index => index >= 0));
+    const selectedCustomIds = new Set(records.filter(R => R.custom).map(R => String(R.custom.id)));
+    const selectedOwners = new Set(records.map(R => R.custom ? 'custom|' + R.w + '|' + R.custom.id : R.add ? 'added|' + R.w + '|' + (R.add.id == null ? adds.indexOf(R.add) : R.add.id) : 'native|' + R.w + '|' + R.e.i));
+    const external = [];
+
+    // Preserve the normal native-instance safety check, but allow links whose
+    // source is also in this deletion set because those objects disappear as a
+    // unit. Links from anything outside the set still block the whole action.
+    if (selectedBase.size) {
+      const g = getWad(wad), deleted = new Set(P.del || []);
+      if (g && g.A && g.B && typeof EC.referrers === 'function') {
+        for (const targetIndex of selectedBase) {
+          const refs = EC.referrers(g.A, g.B, targetIndex) || [];
+          for (const owner of refs) if (!deleted.has(owner) && !selectedBase.has(+owner)) external.push('#' + owner + ' → #' + targetIndex);
+        }
+      }
+    }
+
+    // Project-authored links are not all present in the original archive link
+    // table, so include register overrides and stable IDs from copied objects.
+    for (const [ownerIndex, edit] of Object.entries(P.mods || {})) {
+      const ownerKey = 'native|' + wad + '|' + ownerIndex;
+      if (selectedOwners.has(ownerKey) || (P.del || []).includes(+ownerIndex)) continue;
+      for (const register of edit.linkRegs || []) if (selectedBase.has(Number((edit.regs || {})[register]))) external.push('#' + ownerIndex + ' r' + register);
+      for (const [register, targetId] of edit.lk || []) if (selectedAddIds.has(String(targetId))) external.push('#' + ownerIndex + ' r' + register);
+    }
+    for (let index = 0; index < adds.length; index++) {
+      const add = adds[index], ownerKey = 'added|' + wad + '|' + (add.id == null ? index : add.id);
+      if (selectedOwners.has(ownerKey)) continue;
+      for (const register of add.linkRegs || []) if (selectedBase.has(Number((add.regs || {})[register]))) external.push('added #' + (add.id ?? index + 1) + ' r' + register);
+      for (const [register, targetId] of add.lk || []) if (selectedAddIds.has(String(targetId))) external.push('added #' + (add.id ?? index + 1) + ' r' + register);
+    }
+    if (external.length) throw new Error('cannot delete the group because unselected objects link to ' + [...new Set(external)].join(', ') + '. Remove or change those links first');
+
+    for (const R of records) {
+      if (R.custom) {
+        const C = getProject().customModels && getProject().customModels[R.w];
+        if (C && Array.isArray(C.instances)) C.instances = C.instances.filter(instance => !instance || String(instance.id) !== String(R.custom.id));
+      } else if (R.add) {
+        // Actual array removal happens below in descending index order.
+      } else {
+        P.del = P.del || [];
+        if (!P.del.includes(+R.e.i)) P.del.push(+R.e.i);
+        delete P.mods[R.e.i];
+      }
+    }
+    for (const index of [...selectedAddIndexes].sort((a, b) => b - a)) if (index >= 0 && index < adds.length) adds.splice(index, 1);
+    if (P.del) P.del.sort((a, b) => a - b);
+    pruneUnusedAudioAssets();
+    if (typeof Viewer.setSelection === 'function') Viewer.setSelection([]); else Viewer.sel = null;
+    Viewer.inspect(null); Viewer.refresh(); update(); Viewer.need = true; summary();
+    if (Viewer.$('ed_sum')) Viewer.$('ed_sum').textContent = 'deleted group of ' + targets.length + ' object(s) from ' + targets[0].L;
+    return targets.length;
+  }
 
   const SCRIPT_MODEL_NATIVES = {
     Strat_SetModel: 'model', Strat_SetModelEx: 'model',
@@ -930,13 +1094,60 @@ export function installEntityEditor({
     pruneUnusedAudioAssets();
     summary();
     rmList();
-    const S = Viewer.$('ed_sel'), R = Viewer.sel && rec(Viewer.sel), SI = Viewer.sel && Viewer.scr(Viewer.sel);
+    const S = Viewer.$('ed_sel'), selected = Array.isArray(Viewer.selected) && Viewer.selected.length ? Viewer.selected : (Viewer.sel ? [Viewer.sel] : []);
+    const R = selected.length === 1 ? rec(selected[0]) : (Viewer.sel && selected.length ? rec(Viewer.sel) : null), SI = Viewer.sel && Viewer.scr(Viewer.sel);
     const lv = Viewer.$('ed_lv'), cur = lv.value;
     lv.innerHTML = Viewer.D.filter(l => wadOf(l.id)).map(l => '<option>' + l.id + '</option>').join('');
     if (cur) lv.value = cur;
     else if (Viewer.sel && wadOf(Viewer.sel.L)) lv.value = Viewer.sel.L;
     if (Viewer.tab === 'scr') {
       renderScriptSelection(S);
+      return;
+    }
+    if (selected.length > 1) {
+      const count = selected.length, registerInfo = groupRegisterInfo(selected), hasCustomSelection = selected.some(item => item.customModel);
+      const bulkRegisterPanel = registerInfo && registerInfo.rows.length
+        ? '<details class=bulkregisters><summary>bulk registers · ' + Viewer.esc(registerInfo.type) + '</summary><div class=h>Only shared scalar registers are shown. Pointer-backed, linked, text and audio registers are excluded. Applying a value writes the same raw 32-bit value to every selected object.</div>'
+          + registerInfo.rows.map(row => '<div class=reglink>r' + row.index + (row.label ? ' <span class=h>' + Viewer.esc(row.label) + '</span>' : '')
+            + ' <input type=number id=ed_bulk_r' + row.index + ' min=0 max=4294967295 step=1 value="' + (row.mixed ? '' : row.value) + '" placeholder="' + (row.mixed ? 'mixed' : 'value') + '" style="width:120px">'
+            + ' <button data-bulk-apply="' + row.index + '">apply to all</button></div>').join('') + '</details>'
+        : '<div class=h>Bulk register editing is available only when all selected objects share the same native class and register layout.</div>';
+      S.innerHTML = '<b>' + count + ' objects selected</b> <span class=h>Ctrl/Cmd-click in the 3D view to add or remove objects. Selection is kept within one level.</span><br>'
+        + '<label>move step <input type=number id=ed_st value=' + (S.dataset.st || 1) + ' step="any" style="width:58px"></label><br>'
+        + ['-X', '+X', '-Y', '+Y', '-Z', '+Z'].map(t => '<button data-n="' + t + '">' + t + '</button>').join('')
+        + '<div class=reglink><label>rotation offset step <input type=number id=ed_rot_st value=' + (S.dataset.rotSt || 15) + ' min="-360" max="360" step="any" style="width:64px">&deg;</label> '
+        + ['yaw', ...(hasCustomSelection ? [] : ['pitch', 'roll'])].map(axis => '<span>' + axis + ' <button data-group-rot="' + axis + ':-">−</button> <button data-group-rot="' + axis + ':+">+</button></span>').join(' ') + '</div>'
+        + '<br><button id=ed_cp>copy selection</button> <button id=ed_ps>paste selection</button> <button id=ed_del_group>delete selection</button> <button id=ed_sel_clear>clear selection</button>'
+        + bulkRegisterPanel
+        + '<div class=h>Rotation adds the same angle offset to each selected object independently; positions are not orbited around a group pivot.' + (hasCustomSelection ? ' Custom model placements support yaw only.' : '') + ' Move and copy/paste preserve relative spacing.</div>'; 
+      Viewer.$('ed_st').onchange = () => { S.dataset.st = Viewer.$('ed_st').value; };
+      Viewer.$('ed_rot_st').onchange = () => { S.dataset.rotSt = Viewer.$('ed_rot_st').value; };
+      S.querySelectorAll('button[data-n]').forEach(button => {
+        button.onclick = () => {
+          const step = Number(Viewer.$('ed_st').value) || 1, axis = { X: 0, Y: 1, Z: 2 }[button.dataset.n[1]], delta = [0, 0, 0];
+          delta[axis] = button.dataset.n[0] === '-' ? -step : step; nudge(...delta);
+        };
+      });
+      S.querySelectorAll('button[data-group-rot]').forEach(button => button.onclick = () => {
+        const step = Number(Viewer.$('ed_rot_st').value), [axis, direction] = String(button.dataset.groupRot || '').split(':');
+        if (!Number.isFinite(step) || step === 0) { Viewer.$('ed_sum').textContent = 'enter a non-zero rotation offset'; return; }
+        try { rotateSelectionByAxis(selected, direction === '-' ? -step : step, axis); }
+        catch (error) { Viewer.$('ed_sum').textContent = 'cannot rotate selection: ' + (error && error.message || error); }
+      });
+      S.querySelectorAll('button[data-bulk-apply]').forEach(button => button.onclick = () => {
+        const index = +button.dataset.bulkApply, input = Viewer.$('ed_bulk_r' + index);
+        try {
+          if (!input || String(input.value).trim() === '') throw new Error('enter a register value first');
+          applyGroupRegister(selected, index, input.value);
+        } catch (error) { Viewer.$('ed_sum').textContent = 'cannot update register: ' + (error && error.message || error); }
+      });
+      Viewer.$('ed_del_group').onclick = () => {
+        try { deleteGroupSelection(selected); }
+        catch (error) { Viewer.$('ed_sum').textContent = 'cannot delete selection: ' + (error && error.message || error); }
+      };
+      Viewer.$('ed_cp').onclick = copy;
+      Viewer.$('ed_ps').onclick = () => paste();
+      Viewer.$('ed_sel_clear').onclick = () => { Viewer.setSelection([]); Viewer.inspect(null); update(); };
       return;
     }
     if (!R) {
@@ -1174,7 +1385,7 @@ export function installEntityEditor({
     const entityDisplayName = e.displayName || e.n;
     S.innerHTML = '<b style="color:' + Viewer.col(entityDisplayName) + '">' + Viewer.esc(entityDisplayName) + '</b> <span class=h>' + Viewer.sel.L + ' #' + e.i + (e.added ? ' (new, copy of #' + R.add.from.i + ')' : '') + (R.classClone ? ' · unique script class ' + scriptAttr(R.classAlias || R.classClone.alias) : '') + '</span><br>X ' + f('ed_x', e.p[0], .5) + ' Y ' + f('ed_y', e.p[1], .5) + ' Z ' + f('ed_z', e.p[2], .5) + '<br>yaw ' + f('ed_w', +(e.r / 4096 * 360).toFixed(1), 5) + '&deg;<br>pitch ' + f('ed_pt', +(((R.add || R.m).dp || 0) / 4096 * 360).toFixed(1), 5) + '&deg; roll ' + f('ed_rl', +(((R.add || R.m).dr || 0) / 4096 * 360).toFixed(1), 5) + '&deg; <span class=h>(change from original)</span><br>step <input type=number id=ed_st value=' + (S.dataset.st || 1) + ' style="width:48px"><br>'
       + ['-X', '+X', '-Y', '+Y', '-Z', '+Z'].map(t => '<button data-n="' + t + '">' + t + '</button>').join('') + ' <button data-n="L">&#8634;15</button><button data-n="R">&#8635;15</button><br><button id=ed_cp>copy</button> <button id=ed_ps>paste</button> <button id=ed_dup' + (e.added ? ' disabled title="Duplicate class is available for placed source-level objects, not pasted project instances"' : '') + '>Duplicate class</button> ' + '<button id=ed_del>' + (e.added ? 'delete' : 'remove') + '</button>'
-      + '<div class=h>hold G + move mouse to drag on the ground plane; Ctrl+C / Ctrl+V copy and paste at the cursor</div>'
+      + '<div class=h>Ctrl/Cmd-click other objects in the 3D view to select a group. Hold G + move mouse to drag the group together. Ctrl+C / Ctrl+V copies and pastes the group with relative spacing preserved.</div>'
       + (e.params.length ? '<details' + (regOpen || linkPick ? ' open' : '') + '><summary>registers</summary>' + regHtml + '<div class=h>Pointer-backed strings, dialogue/audio tables, sound links with play/pause previews, and music-bank resources are shown as linked data. Float, fixed-point angle, boolean, music-cue, mission-type, belt-lock, and RanxBlocker belt registers use typed controls; other numeric registers remain raw values with script-use hints where available. Linked object registers have a link... button: press it, then click the object to link to (same level; Esc cancels).</div></details>' : '')
       + scriptParameterRows(R, SI);
 
@@ -1562,8 +1773,46 @@ export function installEntityEditor({
     }
   }
 
+  const cloneEditMap = edits => Object.fromEntries(Object.entries(edits || {}).map(([k, v]) => [k, v && typeof v === 'object' ? { ...v } : v]));
+  const cloneTriggerEdit = value => value ? { ty: value.ty, box: (value.box || []).slice(), poly: value.poly ? value.poly.slice() : null } : null;
+  const clonePathEdit = value => Array.isArray(value) ? value.map(node => node.slice()) : null;
+  function snapshotGroupItem(q) {
+    const R = rec(q);
+    if (!R) throw 'one of the selected objects is no longer editable';
+    if (R.custom) {
+      return {
+        type: 'custom', fromWad: R.w, position: (R.custom.position || q.p || [0, 0, 0]).slice(),
+        instance: { ...R.custom, position: (R.custom.position || q.p || [0, 0, 0]).slice(), rotation: (R.custom.rotation || [0, 0, 0]).slice(), scale: (R.custom.scale || [1, 1, 1]).slice() },
+        identity: { kind: 'custom', wad: R.w, id: String(R.custom.id) }, selectionKey: 'custom|' + String(q.L) + '|' + String(q.customModelId)
+      };
+    }
+    const H = R.add || R.m, from = R.add ? R.add.from : { w: R.w, i: R.e.i };
+    const addList = (getProject().wads && getProject().wads[R.w] && getProject().wads[R.w].adds) || [];
+    const addIndex = R.add ? addList.indexOf(R.add) : -1;
+    return {
+      type: 'native', ownerWad: R.w, at: R.w, from: { ...from }, position: (q.p || R.e.p || [0, 0, 0]).slice(),
+      dy: H.dy || 0, dp: H.dp || 0, dr: H.dr || 0, regs: { ...(H.regs || {}) },
+      linkRegs: (H.linkRegs || []).slice(), lk: (H.lk || []).map(link => link.slice()),
+      texts: cloneEditMap(H.texts), sounds: cloneEditMap(H.sounds), trigger: cloneTriggerEdit(H.trigger),
+      path: clonePathEdit(H.path), pathMap: H.pathMap ? H.pathMap.slice() : null,
+      identity: R.add ? { kind: 'added', wad: R.w, id: R.add.id == null ? null : R.add.id, index: addIndex } : { kind: 'native', wad: R.w, index: R.e.i },
+      selectionKey: String(q.L) + '#' + String(q.i)
+    };
+  }
+  function copyGroupSelection() {
+    const selected = Array.isArray(Viewer.selected) ? Viewer.selected : [];
+    if (selected.length < 2) return false;
+    const anchor = Viewer.sel && Viewer.sel.p ? Viewer.sel.p.slice() : selected[selected.length - 1].p.slice();
+    const items = selected.map(snapshotGroupItem);
+    clip = { group: true, anchor, primaryKey: Viewer.sel && (Viewer.sel.customModel ? 'custom|' + Viewer.sel.L + '|' + Viewer.sel.customModelId : Viewer.sel.L + '#' + Viewer.sel.i), items };
+    pruneUnusedAudioAssets();
+    Viewer.$('ed_sum').textContent = 'copied group of ' + items.length + ' object(s); relative spacing and positions will be preserved';
+    return true;
+  }
+
   function copy() {
     if (!Viewer.sel) return;
+    if (copyGroupSelection()) return;
     const R = rec(Viewer.sel);
     if (!R) return;
     if (R.custom) {
@@ -1589,8 +1838,134 @@ export function installEntityEditor({
     if (t < 0 || t > 5000) return null;
     return Viewer.ggame(Viewer.camera.position.clone().addScaledVector(v, t));
   }
+  function pasteGroup(at) {
+    const targetLevel = Viewer.sel && Viewer.sel.L, targetWad = targetLevel && wadOf(targetLevel);
+    if (!targetWad) throw new Error('select a loaded target level first');
+    const anchor = Array.isArray(clip.anchor) ? clip.anchor : (clip.items[0] && clip.items[0].position) || [0, 0, 0];
+    const targetOrigin = at || ground(mouse.x, mouse.y, Viewer.sel.p[1]) || [Viewer.sel.p[0] + 3, Viewer.sel.p[1], Viewer.sel.p[2] + 3];
+    const delta = targetOrigin.map((value, axis) => value - (anchor[axis] || 0));
+    const project = getProject(), nativeItems = clip.items.filter(item => item && item.type === 'native'), customItems = clip.items.filter(item => item && item.type === 'custom');
+    // Validate every native source before writing any additions. This mirrors
+    // the existing single-object cross-level copy checks.
+    for (const item of nativeItems) {
+      const sourceWad = item.from && item.from.w;
+      if (!sourceWad) throw new Error('a selected object has no source LCS');
+      const sourceLevel = sourceWad.replace(/\.LCS$/i, '');
+      if (sourceLevel !== targetLevel) {
+        const source = getWad(sourceWad);
+        if (!source) throw new Error('source level ' + sourceWad + ' is not loaded');
+        const e = srcEnt({ from: item.from });
+        if (!e) throw new Error('source object ' + sourceWad + ' #' + item.from.i + ' is unavailable');
+        const reason = ensureClass(targetWad, sourceWad, e.n);
+        if (reason) throw new Error(e.n + ' cannot be copied into ' + targetWad + ': ' + reason);
+        const bad = EC.prefabCheck(source.A, source.B, item.from.i);
+        if (bad) throw new Error(bad);
+      }
+    }
+    // Check all custom-model dependencies before creating any of the group.
+    for (const item of customItems) {
+      const source = project.customModels && project.customModels[item.fromWad];
+      if (!source || !(source.assets || []).some(asset => asset && asset.id === item.instance.assetId)) {
+        throw new Error('custom model asset ' + (item.instance && item.instance.assetId || '?') + ' is no longer available');
+      }
+    }
+
+    let nextId = addMaxId();
+    const nativeCopies = [], customCopies = [], idByIdentity = new Map();
+    const identityKey = identity => {
+      if (!identity) return null;
+      if (identity.kind === 'native') return 'native|' + identity.wad + '|' + identity.index;
+      if (identity.kind === 'added') return identity.id == null ? null : 'added|' + identity.wad + '|' + identity.id;
+      return identity.kind === 'custom' ? 'custom|' + identity.wad + '|' + identity.id : null;
+    };
+    for (const item of nativeItems) {
+      const record = {
+        from: { ...item.from },
+        p: item.position.map((value, axis) => r3(value + delta[axis])),
+        dy: item.dy || 0, dp: item.dp || 0, dr: item.dr || 0,
+        regs: { ...(item.regs || {}) }, linkRegs: (item.linkRegs || []).slice(), lk: (item.lk || []).map(link => link.slice()),
+        texts: cloneEditMap(item.texts), sounds: cloneEditMap(item.sounds),
+        trigger: cloneTriggerEdit(item.trigger), path: clonePathEdit(item.path), pathMap: item.pathMap ? item.pathMap.slice() : null,
+        id: ++nextId
+      };
+      nativeCopies.push({ item, record, index: null });
+      const key = identityKey(item.identity); if (key) idByIdentity.set(key, record.id);
+    }
+    // Custom placements keep their source assets in the project file; copy the
+    // asset metadata into the destination level and give each placement a new ID.
+    for (const item of customItems) {
+      const source = project.customModels[item.fromWad], sourceAsset = (source.assets || []).find(asset => asset && asset.id === item.instance.assetId);
+      const destination = project.customModels[targetWad] || (project.customModels[targetWad] = { assets: [], instances: [] });
+      destination.assets = Array.isArray(destination.assets) ? destination.assets : [];
+      destination.instances = Array.isArray(destination.instances) ? destination.instances : [];
+      if (!destination.assets.some(asset => asset && asset.id === sourceAsset.id)) destination.assets.push({ ...sourceAsset });
+      let id;
+      do { id = 'cmi_group_' + Date.now().toString(36) + '_' + (++customPasteSeq).toString(36); }
+      while (destination.instances.some(instance => instance && instance.id === id));
+      const position = item.position.map((value, axis) => r3(value + delta[axis]));
+      const instance = { ...item.instance, id, position, rotation: (item.instance.rotation || [0, 0, 0]).slice(), scale: (item.instance.scale || [1, 1, 1]).slice(), name: (item.instance.name || 'Custom model') + ' copy' };
+      destination.instances.push(instance);
+      customCopies.push({ item, id, instance });
+      const key = identityKey(item.identity); if (key) idByIdentity.set(key, id);
+    }
+
+    // For source links whose target is also in the copied group, point the new
+    // objects at the new copies. Cross-level external links are stripped just
+    // like the existing one-object paste path; same-level links to unselected
+    // existing additions are retained.
+    for (const entry of nativeCopies) {
+      const { item, record } = entry, sameLevel = String(item.at || item.ownerWad || item.from.w).toLowerCase() === String(targetWad).toLowerCase();
+      if (!sameLevel) stripLinkRegs(record);
+      const keptLinkRegs = [];
+      for (const rg of item.linkRegs || []) {
+        const targetIndex = Number(item.regs && item.regs[rg]);
+        const mapped = idByIdentity.get('native|' + item.ownerWad + '|' + targetIndex);
+        if (mapped != null) {
+          record.lk = record.lk || []; record.lk.push([+rg, mapped]); delete record.regs[rg];
+        } else if (sameLevel) keptLinkRegs.push(+rg);
+      }
+      record.linkRegs = keptLinkRegs;
+      const linksByRegister = new Map();
+      for (const [rg, oldId] of item.lk || []) {
+        const mapped = idByIdentity.get('added|' + item.ownerWad + '|' + oldId);
+        if (mapped != null) linksByRegister.set(+rg, mapped);
+        else if (sameLevel) linksByRegister.set(+rg, oldId);
+      }
+      for (const [rg, targetId] of record.lk || []) if (!linksByRegister.has(+rg) && sameLevel) linksByRegister.set(+rg, targetId);
+      record.lk = [...linksByRegister].map(([rg, targetId]) => [rg, targetId]);
+      entry.index = pushAdds(targetWad, record, { deep: false });
+    }
+
+    Viewer.refresh();
+    const created = [];
+    const level = Viewer.D.find(candidate => candidate.id === targetLevel);
+    for (const entry of nativeCopies) {
+      const q = Viewer.all.find(candidate => candidate.L === targetLevel && candidate.added === entry.index + 1)
+        || (level && Viewer.all.find(candidate => candidate.L === targetLevel && candidate.i === level.nb + entry.index));
+      if (q) created.push(q);
+    }
+    for (const entry of customCopies) {
+      const q = Viewer.all.find(candidate => candidate.L === targetLevel && candidate.customModel && candidate.customModelId === entry.id);
+      if (q) created.push(q);
+    }
+    const primaryItemKey = clip.primaryKey;
+    let primary = null;
+    for (const entry of nativeCopies) if (primaryItemKey && entry.item.selectionKey === primaryItemKey) primary = Viewer.all.find(candidate => candidate.L === targetLevel && candidate.added === entry.index + 1) || null;
+    if (!primary) for (const entry of customCopies) if (primaryItemKey && entry.item.selectionKey === primaryItemKey) primary = Viewer.all.find(candidate => candidate.L === targetLevel && candidate.customModel && candidate.customModelId === entry.id) || null;
+    primary = primary || created[created.length - 1] || null;
+    if (typeof Viewer.setSelection === 'function') Viewer.setSelection(created, primary);
+    else Viewer.sel = primary;
+    Viewer.inspect(Viewer.sel); update(); Viewer.need = true;
+    Viewer.$('ed_sum').textContent = 'pasted group: ' + created.length + ' object(s) into ' + targetLevel + ' with original relative spacing preserved';
+  }
+
   function paste(at) {
     if (!clip || !Viewer.sel) return;
+    if (clip.group && Array.isArray(clip.items)) {
+      try { pasteGroup(at); }
+      catch (error) { Viewer.$('ed_sum').textContent = 'cannot paste group: ' + (error && error.message || error); }
+      return;
+    }
     const w = wadOf(Viewer.sel.L);
     if (clip.customModel) {
       try {
@@ -1656,8 +2031,14 @@ export function installEntityEditor({
   Viewer.cv.addEventListener('mousemove', e => {
     mouse = { x: e.clientX, y: e.clientY };
     if (grab && Viewer.sel && !Viewer.drag) {
-      const R = rec(Viewer.sel), g = R && ground(e.clientX, e.clientY, Viewer.sel.p[1]);
-      if (g) setPos(R, [g[0], Viewer.sel.p[1], g[2]]);
+      const primary = Viewer.sel, g = ground(e.clientX, e.clientY, primary.p[1]);
+      if (g) {
+        const delta = [g[0] - primary.p[0], 0, g[2] - primary.p[2]];
+        if (Math.abs(delta[0]) + Math.abs(delta[2]) > 1e-5) {
+          const targets = Array.isArray(Viewer.selected) && Viewer.selected.length ? Viewer.selected : [primary];
+          setPositionsBatch(targets, item => [item.p[0] + delta[0], item.p[1] + delta[1], item.p[2] + delta[2]]);
+        }
+      }
     }
   });
 
@@ -1666,6 +2047,11 @@ export function installEntityEditor({
     ent,
     rec,
     setPosition: (q, p) => { const R = rec(q); if (R) setPos(R, p); },
+    moveSelection: delta => nudge(+delta[0] || 0, +delta[1] || 0, +delta[2] || 0),
+    rotateSelection: (deltaDegrees, axis = 'yaw') => rotateSelectionByAxis(Viewer.selected, deltaDegrees, axis),
+    deleteSelection: () => deleteGroupSelection(Viewer.selected),
+    setGroupRegister: (k, v) => applyGroupRegister(Viewer.selected, k, v),
+    groupRegisterInfo: () => groupRegisterInfo(Viewer.selected),
     setYaw: (q, deg) => { const R = rec(q); if (R) setYaw(R, deg); },
     setRegister: (q, k, v) => { const R = rec(q); if (R) setReg(R, k, v); },
     setTrigger: (q, trigger) => { const R = rec(q); if (R) setTrigger(R, trigger); },

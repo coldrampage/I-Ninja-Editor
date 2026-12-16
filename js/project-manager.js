@@ -9,6 +9,34 @@ import {makeInilevelStratAsset} from './inilevel-strat-adapter.js?v=step216-bund
 import {appendInilevelRender, makeEmptyStandaloneLcm, inspectSpatialCellRoot, findLevelDrawQueues} from './native-level-writer.js?v=step216-bundle-textures-1024';
 import { preferredCleanDonorLcm } from './sky-environment-policy.js?v=step178-paired-sky-donor';
 import { createPatchPackage, readPatchPackage, validatePatchProjectArchiveCoverage, sha256Hex, PATCH_FILE_EXTENSION, MAX_PATCH_FILE_BYTES } from './patch-format.js?v=step240-distributable-patch-import';
+
+// Keep class-import operations that are consumed by an existing-instance class
+// replacement as well as imports consumed by newly-added prefab instances.
+// Enemy randomization and the Duplicate/replace-class workflows use mods[].classAlias
+// and do not create an adds[] entry, so filtering only by adds silently dropped the
+// imported class before Build and left the instance pointing at a missing class.
+export function retainRequiredClassImports(classOperations, adds, mods) {
+  const modRecords = Object.values(mods || {});
+  const usedAliases = new Set(modRecords
+    .map(mod => mod && mod.classAlias)
+    .filter(value => typeof value === 'string' && value.length));
+  const cloneIds = new Set(modRecords
+    .map(mod => mod && mod.classClone && mod.classClone.id)
+    .filter(value => value != null)
+    .map(String));
+  const addRecords = Array.isArray(adds) ? adds : [];
+  return (Array.isArray(classOperations) ? classOperations : []).filter(operation => {
+    if (operation && operation.cloneId && cloneIds.has(String(operation.cloneId))) return true;
+    if (!operation || !operation.from || !operation.from.w) return false;
+    const usedByAddedInstance = addRecords.some(add => add && add.from && add.from.w === operation.from.w
+      && (!add.className || !operation.from.name || add.className === operation.from.name));
+    if (usedByAddedInstance) return true;
+    const operationAliases = [operation.from.name, ...(Array.isArray(operation.variants)
+      ? operation.variants.map(variant => variant && variant.alias) : [])];
+    return operationAliases.some(alias => typeof alias === 'string' && usedAliases.has(alias));
+  });
+}
+
 function inilevelBounds(data) {
   const bounds = [[Infinity, Infinity, Infinity], [-Infinity, -Infinity, -Infinity]];
   let count = 0;
@@ -271,7 +299,7 @@ export function migrateProjectData(input, playableCharacterProfiles = {}) {
     const mods = Object.values(record.mods || {}).some(m => m && (
       (Array.isArray(m.d) && m.d.some(Number)) || m.dy || m.dp || m.dr || Object.keys(m.regs || {}).length ||
       (m.lk && m.lk.length) || Object.keys(m.texts || {}).length || Object.keys(m.sounds || {}).length ||
-      !!m.trigger || !!m.path || !!m.classAlias || !!m.classClone
+      !!m.trigger || !!m.path || !!m.classAlias || !!m.classClone || !!m.replayObjective
     ));
     const active = mods || record.adds.length || record.del.length || record.classes.length || Object.keys(record.music).length || Object.keys(record.sounds).length;
     if (active && !isStandaloneProjectLcsTarget(targetWad, project.levelModels)) liveTargets.add(targetWad);
@@ -589,12 +617,7 @@ export function installProjectManager({
       // the source level is commonly closed when a project is re-saved. New
       // records carry className/sourceDependency; legacy records conservatively
       // retain every import operation from a source WAD still referenced by an add.
-      const classes = (P.classes || []).filter(k => {
-        if (k && k.cloneId && cloneIds.has(String(k.cloneId))) return true;
-        if (!k || !k.from || !k.from.w) return false;
-        return adds.some(a => a && a.from && a.from.w === k.from.w
-          && (!a.className || !k.from.name || a.className === k.from.name));
-      });
+      const classes = retainRequiredClassImports(P.classes || [], adds, mods);
       if (Object.keys(mods).length || adds.length || del.length || classes.length || Object.keys(music).length || Object.keys(sounds).length) {
         out[w] = {vol: volOf(w) || P.vol, mods, adds, del, classes, music, sounds, fp: P.fp};
       }
