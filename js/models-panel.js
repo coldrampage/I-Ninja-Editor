@@ -1,10 +1,10 @@
 // Models panel: browsing parsed meshes, previewing and assigning 3D overlays.
 import { siWad, SiAn, alphaProps, parseTga, parseMaterialResources, instances as parseLcsInstances } from './vol-core.js?v=step216-bundle-textures-1024';
 import { parseIninjaModelBundle, bytesToBase64, base64ToBytes, editorPreviewUvs } from './custom-models.js?v=step216-bundle-textures-1024';
-import { setEntityOverlayRefresh, setEntityOverlayUpdater, setExtraEntityProvider } from './viewer.js?v=step247-mission-randomizer';
+import { setEntityOverlayRefresh, setEntityOverlayUpdater, setExtraEntityProvider } from './viewer.js?v=step260-ranxblocker-model-r3';
 import { resolveEntryModelSelection, cloneAwareEntryModelQuery, isNonRenderingMapClass } from './entry-models.js?v=step238-nonvisual-appearance-policy';
 import { resolveModelMaterialPasses, modelMaterialPassIsDynamic, modelMaterialPassState } from './model-material-preview.js?v=step233-uv-rotation-direction';
-import { resolveLoadedSceneSky } from './sky-environment.js?v=step247-mission-randomizer';
+import { resolveLoadedSceneSky } from './sky-environment.js?v=step260-ranxblocker-model-r3';
 
 export function installModelEditor({Viewer, THREE, EC, getProject, getWad, wadOf, summary}) {
 // ---- models: browse the object meshes of any strat wad, assign one to an entity (or a class) so it is drawn in the 3D view; assignments are saved in the project

@@ -1314,7 +1314,7 @@ function mergeB(B0,newRel,specs){
 const resName=t=>KN[t]||('type 0x'+t.toString(16));
 // hooks.res(type,srcOff) -> equivalent target offset (null/throw when the target has none); hooks.cls(name) -> target class record.
 // opts.addRes: copy what the target lacks; opts.memo: Map(srcOff->newOff) shared between calls of one patch. Returns Map(srcOff->newOff).
-function copyGraph(S,bld,roots,hooks,opts){opts=opts||{};const A=S.A,U=S.U,relS=S.w.rel,memo=opts.memo||new Map(),addRes=!!opts.addRes;
+function copyGraph(S,bld,roots,hooks,opts){opts=opts||{};const A=S.A,U=S.U,relS=S.w.rel,memo=opts.memo||new Map(),addRes=!!opts.addRes,forceCopyTypes=new Set(opts.forceCopyTypes||[]);
  const nodes=new Map(),order=[],units=[],groups=new Map(),splitOk={};
  const meshUse=S.meshUse||(S.meshUse=(()=>{const m=new Map();for(const k of[0x80000021,0x80000022])for(const p of S.imp[k]||[]){const t=U(p+12);if(!m.has(t))m.set(t,[]);m.get(t).push(p)}return m})());
  const tryHook=(ty,off)=>{if(!addRes)return hooks.res(ty,off);try{const n=hooks.res(ty,off);return n==null?null:n}catch(e){return null}};
@@ -1334,7 +1334,12 @@ function copyGraph(S,bld,roots,hooks,opts){opts=opts||{};const A=S.A,U=S.U,relS=
   if(c.k==='class'||c.k==='str'){nodes.set(t,c);continue}
   if(c.k==='res'){
    if(c.type===5&&addRes&&(S.res.get(t-16)===0x21||S.res.get(t-16)===0x22)&&ext(t-16)===16&&!nodes.has(t-16)){q.unshift([t-16,own,0]);q.push([t,own,0]);continue}   // the 64-byte record is the tail of a part: expand the part (head) first
-   const n=tryHook(c.type,t);if(n!=null){nodes.set(t,{k:'leaf',n});if((c.type===0x21||c.type===0x22)&&ext(t)===16&&S.res.get(t+16)===5)nodes.set(t+16,{k:'leaf',n:n+16});continue}
+   // A mesh-part record is more than its visible mesh/material pair: its previous-part
+   // links and sidecar descriptors are part of the model's ordered assembly. Reusing a
+   // geometrically similar target part can splice the source chain into an unrelated
+   // target model. Private class variants therefore force-copy part records while still
+   // allowing their immutable mesh/material/texture dependencies to be reused.
+   const n=forceCopyTypes.has(c.type)?null:tryHook(c.type,t);if(n!=null){nodes.set(t,{k:'leaf',n});if((c.type===0x21||c.type===0x22)&&ext(t)===16&&S.res.get(t+16)===5)nodes.set(t+16,{k:'leaf',n:n+16});continue}
    if(!addRes)throw'no equivalent of resource type 0x'+c.type.toString(16)+' @'+t.toString(16)+' in the target';
    if((c.type===0x113||c.type===0x115)&&!hooks.snd)throw'it uses sounds this level does not have; to copy sounds load the level\'s .avl (same name as the .vol) together with the .vol';
    if(!RES_COPY.has(c.type))throw'it needs '+resName(c.type)+' @'+t.toString(16)+', which this level does not have and which cannot be copied yet';
@@ -1598,7 +1603,13 @@ function transplantOnce(A0,B0,S,names,hooks,opt){opt=opt||{};const bld=Builder(A
  const newRec=new Map();grp.forEach((c,i)=>newRec.set(c.off,clsNew+(ncl+i)*0x2c));
  // every non-code pointer in the new blocks is resolved by the data copier (strings, level data, pool data, resources, classes)
  const roots=[];for(const b of blocks)for(let p=b.p;p<b.p+4*b.n;p+=4)if(S.w.rel.has(p)){const v=S.U(p),k=classify(S,v).k;if(k!=='code'&&!newRec.has(v))roots.push(v)}
- const pmap=hooks.addRes?copyGraph(S,bld,[...new Set(roots)],hooks,{addRes:true}):copyData(S,bld,[...new Set(roots)],hooks);
+ // RanxBlocker's mesh-part records carry model-specific previous-part and sidecar links.
+ // When that exact root is privately aliased beside a target RanxBlocker, geometrically
+ // similar target parts must not be reused. Keep other private class clones on the normal
+ // resource-identity path (e.g. BeachFern/Torch duplicate-class imports).
+ const hasPrivateRanxBlocker=!!(opt.aliases&&opt.aliases.RanxBlocker&&opt.aliases.RanxBlocker!=='RanxBlocker');
+ const forceCopyTypes=opt.forceCopyTypes||(hasPrivateRanxBlocker?[0x21,0x22]:[]);
+ const pmap=hooks.addRes?copyGraph(S,bld,[...new Set(roots)],hooks,{addRes:true,forceCopyTypes}):copyData(S,bld,[...new Set(roots)],hooks);
  for(const b of blocks){const to=bmap.get(b.p);bld.A.set(S.A.subarray(b.p,b.p+4*b.n),to);
   for(let p=b.p;p<b.p+4*b.n;p+=4){if(!S.w.rel.has(p))continue;const v=S.U(p),q=to+(p-b.p);let n;
    if(newRec.has(v))n=newRec.get(v);else{const k=classify(S,v).k;if(k==='code'){n=mapCode(v);if(n==null)throw'code in block @'+b.p.toString(16)+' points outside the copied blocks'}else n=pmap.get(v);if(n==null)throw'unresolved pointer in block @'+b.p.toString(16)}

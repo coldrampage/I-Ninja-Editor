@@ -2,6 +2,9 @@
 // Operates on each destination LCS plus its StreamNextArea / SetNextArea closure.
 // Mission types are assigned without duplicates per level; authored target values are reused when available.
 import { instances } from './vol-core.js?v=step216-bundle-textures-1024';
+import { startRandomizerWorker } from './randomizer-worker-client.js?v=step260-ranxblocker-model-r3';
+import { drainRandomizerApplySteps, runRandomizerApplySteps, createRandomizerApplyOverlay } from './randomizer-apply-runtime.js?v=step260-ranxblocker-model-r3';
+import { startRandomizerApplyWorker } from './randomizer-apply-worker-client.js?v=step259-apply-worker-client';
 
 const LEVEL_WAD = /^(\d{2}-\d{2})\.LCS$/i;
 const RED_COIN_OBJECTS = new Set([
@@ -47,6 +50,27 @@ function clone(value) {
 }
 function modFor(project, wad, index) {
   return project?.wads?.[wad]?.mods?.[String(index)] || null;
+}
+function snapshotReplayMod(mod) {
+  if (!mod) return null;
+  return {
+    classAlias: mod.classAlias ?? null,
+    regs: clone(mod.regs || {}),
+    texts: clone(mod.texts || {}),
+    replayObjective: clone(mod.replayObjective || null)
+  };
+}
+function stableSnapshot(value) {
+  if (Array.isArray(value)) return value.map(stableSnapshot);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const key of Object.keys(value).sort()) out[key] = stableSnapshot(value[key]);
+    return out;
+  }
+  return value;
+}
+function sameSnapshot(a, b) {
+  return JSON.stringify(stableSnapshot(a)) === JSON.stringify(stableSnapshot(b));
 }
 function ensureMod(project, wad, index) {
   project.wads = project.wads || {};
@@ -130,13 +154,16 @@ function readRegs(level, entity) {
   return { inst, cls, regs };
 }
 function hasOutgoingLinks(level, entityIndex) {
+  if (level.outgoingLinkSources instanceof Set) return level.outgoingLinkSources.has(entityIndex);
   return (level.S?.w?.links || []).some(link => Array.isArray(link) && link[0] === entityIndex);
 }
-function makeLevelMap({ Viewer, EC, getWad, instanceReader = instances }) {
+function makeLevelMap({ Viewer, EC, getWad, instanceReader = instances, onProgress = () => {} }) {
   const files = (Viewer.files || []).filter(file => LEVEL_WAD.test(String(file?.name || ''))
     && !file.projectBuildOutput && !file.projectPreviewTarget);
   const levels = new Map(), errors = [], duplicateIds = [];
-  for (const file of files) {
+  for (let fileIndex = 0; fileIndex < files.length; fileIndex++) {
+    const file = files[fileIndex];
+    onProgress({ stage: 'Reading objective level files', current: fileIndex + 1, total: files.length, label: file.name });
     const match = LEVEL_WAD.exec(String(file.name));
     const id = match?.[1];
     if (!id) continue;
@@ -148,7 +175,15 @@ function makeLevelMap({ Viewer, EC, getWad, instanceReader = instances }) {
       const S = EC.SrcCtx(wad.A, wad.B, file);
       if (!S?.w) throw new Error('STRAT instance context is unavailable');
       const entityByIndex = new Map(entities.map(entity => [entity.i, entity]));
-      levels.set(id, { id, wad: file.name, volume: file.vol, A: wad.A, B: wad.B, S, entities, entityByIndex });
+      const outgoingLinksByEntity = new Map(), outgoingLinkSources = new Set();
+      for (const link of S.w.links || []) {
+        if (!Array.isArray(link) || !Number.isInteger(link[0])) continue;
+        outgoingLinkSources.add(link[0]);
+        let list = outgoingLinksByEntity.get(link[0]);
+        if (!list) outgoingLinksByEntity.set(link[0], list = []);
+        list.push(link);
+      }
+      levels.set(id, { id, wad: file.name, volume: file.vol, A: wad.A, B: wad.B, S, entities, entityByIndex, outgoingLinksByEntity, outgoingLinkSources });
     } catch (error) { errors.push(id + ': ' + (error?.message || error)); }
   }
   return { files, levels, errors, duplicateIds };
@@ -175,7 +210,9 @@ function enemyGeneratorTargets(level) {
     if (String(generator.n || '') !== 'EnemyGenerator') continue;
     const inst = level.S.w.instances[generator.i], cls = inst && level.S.w.classes[inst.cls];
     if (!inst || !cls || !Number.isInteger(cls.ninit)) continue;
-    for (const link of level.S.w.links || []) {
+    const generatorLinks = level.outgoingLinksByEntity instanceof Map
+      ? (level.outgoingLinksByEntity.get(generator.i) || []) : (level.S.w.links || []);
+    for (const link of generatorLinks) {
       if (!Array.isArray(link) || link[0] !== generator.i) continue;
       const register = Number(link[1]);
       if (!Number.isInteger(register) || register < 0 || register >= cls.ninit) continue;
@@ -188,7 +225,7 @@ function enemyGeneratorTargets(level) {
   return targets;
 }
 function baseCoinMetadata(level, entity, project) {
-  const mod = modFor(project, level.wad, entity.i);
+  const mod = snapshotReplayMod(modFor(project, level.wad, entity.i));
   const previous = mod?.replayObjective?.kind === 'coin' ? mod.replayObjective : null;
   const raw = readRegs(level, entity);
   if (!raw) return { error: 'initial registers are unreadable' };
@@ -263,7 +300,7 @@ function collectCoinCandidates(root, levelIds, levels, project) {
       const kind = meta.originalClass === 'Pickup' || meta.originalClass === 'Pickup_MissionGoal' ? 'pickup'
         : (BARREL_OBJECTS.has(meta.originalClass) ? 'barrel' : 'totem');
       const item = {
-        key: level.wad + '#' + entity.i, root, level: id, wad: level.wad, index: entity.i,
+        key: level.wad + '#' + entity.i, root, level: id, wad: level.wad, volume: level.volume, index: entity.i,
         name: entity.n, originalClass: meta.originalClass, originalRegs: meta.originalRegs,
         originalModRegs: meta.originalModRegs, originalClassAlias: meta.originalClassAlias,
         previousDesiredClass: meta.previousDesiredClass, kind, totemState: state,
@@ -308,8 +345,8 @@ function slotInfo(record, slot) {
   return { slot, typeReg, valueReg, type: Number(record.sensei.regs[typeReg]) >>> 0, value: Number(record.sensei.regs[valueReg]) >>> 0 };
 }
 
-export function scanReplayObjectiveRandomizer({ Viewer, EC, getWad, project = {}, missionRecords = [], instanceReader = instances } = {}) {
-  const { levels, errors, duplicateIds } = makeLevelMap({ Viewer, EC, getWad, instanceReader });
+export function scanReplayObjectiveRandomizer({ Viewer, EC, getWad, project = {}, missionRecords = [], instanceReader = instances, onProgress = () => {} } = {}) {
+  const { levels, errors, duplicateIds } = makeLevelMap({ Viewer, EC, getWad, instanceReader, onProgress });
   const records = Array.isArray(missionRecords) ? missionRecords : [];
   const roots = new Map(), senseiTargets = [], excluded = [], warnings = [...errors];
   const classSources = new Map();
@@ -333,12 +370,14 @@ export function scanReplayObjectiveRandomizer({ Viewer, EC, getWad, project = {}
     const slots = [slotInfo(record, 1), slotInfo(record, 2)];
     for (const slot of slots) {
       if (slot.type === 1 || slot.type === 2 || slot.type === 3 || slot.type === 4) {
-        senseiTargets.push({ root, wad: record.wad, index: record.sensei.index, sensei: record.sensei, senseiMod: modFor(project, record.wad, record.sensei.index), r9: record.sensei.r9 || null, slot });
+        senseiTargets.push({ root, wad: record.wad, index: record.sensei.index, sensei: record.sensei, senseiMod: snapshotReplayMod(modFor(project, record.wad, record.sensei.index)), r9: record.sensei.r9 || null, slot });
       }
       if (slot.type === 4) rootRecord.redCoin = true;
     }
   }
+  let rootScanIndex = 0;
   for (const rootRecord of roots.values()) {
+    onProgress({ stage: 'Checking streamed objective groups', current: ++rootScanIndex, total: roots.size, label: rootRecord.target });
     {
       const closure = streamClosure(rootRecord.target, levels);
       rootRecord.levels = closure.levels;
@@ -374,6 +413,7 @@ export function scanReplayObjectiveRandomizer({ Viewer, EC, getWad, project = {}
     }
   }
   senseiTargets.sort((a, b) => a.wad.localeCompare(b.wad) || a.index - b.index || a.slot.slot - b.slot.slot);
+  onProgress({ stage: 'Objective scan complete', current: 1, total: 1, label: roots.size + ' replay destinations' });
   return {
     roots: [...roots.values()].sort((a, b) => a.target.localeCompare(b.target, undefined, { numeric: true })),
     senseiTargets, classSources, levels, errors, warnings, excluded, duplicateIds,
@@ -634,7 +674,19 @@ export function createReplayObjectivePlan(scan, seed = '', { randomizeMissionTyp
         type, slot: target.slot.slot, ...rolled, textEdits });
     }
   }
-  return { seed: String(seed || ''), randomizeMissionTypes, coinChanges, huntChanges, scalarChanges, missionTypeChanges, rootSummaries, blocked,
+  const plannedSenseiKeys = new Set([...huntChanges, ...scalarChanges, ...missionTypeChanges].map(item => item.wad + '#' + item.index));
+  const senseiChecksByKey = new Map();
+  for (const target of scan.senseiTargets) {
+    const key = target.wad + '#' + target.index;
+    if (!plannedSenseiKeys.has(key) || senseiChecksByKey.has(key)) continue;
+    const mod = target.senseiMod;
+    senseiChecksByKey.set(key, {
+      wad: target.wad, index: target.index, root: target.root,
+      state: { regs: clone(mod?.regs || {}), texts: clone(mod?.texts || {}), replayObjective: clone(mod?.replayObjective || null) }
+    });
+  }
+  const senseiChecks = [...senseiChecksByKey.values()];
+  return { seed: String(seed || ''), randomizeMissionTypes, coinChanges, huntChanges, scalarChanges, missionTypeChanges, rootSummaries, blocked, senseiChecks,
     counts: { redCoins: coinChanges.filter(item => item.red).length, coinObjects: coinChanges.length,
       huntTargets: huntChanges.length, timedOrScoreTargets: scalarChanges.length,
       missionTypes: missionTypeChanges.length, coinEdits: coinChanges.filter(coinItemNeedsWrite).length } };
@@ -668,7 +720,7 @@ function registerOverridesForClassChange(item, desiredClass) {
   return result;
 }
 
-export function applyReplayObjectivePlan(project, plan, { getWad, EC, ensureClass, invalidateClassChecks = () => {}, classSources } = {}) {
+function* applyReplayObjectivePlanSteps(project, plan, { getWad, EC, ensureClass, invalidateClassChecks = () => {}, classSources } = {}) {
   if (!project || typeof project !== 'object') throw new Error('an open project is required');
   if (!plan || !Array.isArray(plan.coinChanges) || !Array.isArray(plan.huntChanges) || !Array.isArray(plan.scalarChanges)) throw new Error('a generated replay-objective plan is required');
   const coinChanges = plan.coinChanges;
@@ -679,18 +731,57 @@ export function applyReplayObjectivePlan(project, plan, { getWad, EC, ensureClas
     ...missionTypeChanges.map(item => ({ wad: item.wad, index: item.index }))];
   if (!allWrites.length) throw new Error('the generated plan contains no safe replay-objective changes');
   const targetWads = [...new Set(allWrites.map(item => item.wad))];
-  const beforeWads = new Map(targetWads.map(wad => [wad, {
-    existed: !!(project.wads && Object.prototype.hasOwnProperty.call(project.wads, wad)),
-    value: project.wads && project.wads[wad] ? clone(project.wads[wad]) : undefined
-  }]));
+  const beforeWads = new Map();
+  for (let index = 0; index < targetWads.length; index++) {
+    const wad = targetWads[index];
+    beforeWads.set(wad, {
+      existed: !!(project.wads && Object.prototype.hasOwnProperty.call(project.wads, wad)),
+      value: project.wads && project.wads[wad] ? clone(project.wads[wad]) : undefined
+    });
+    yield { stage: 'Snapshotting objective levels', current: index + 1, total: targetWads.length, label: wad };
+  }
   const beforeDependencies = clone(project.dependencies || null);
   try {
+    // Background scans run while the UI remains interactive. Reject a stale
+    // plan before it can overwrite any project edits made after the scan.
+    let checkedCoins = 0;
+    for (const item of coinChanges) {
+      if (coinItemNeedsWrite(item)) {
+        const current = modFor(project, item.wad, item.index);
+        const expected = item.meta?.mod || null;
+        const coinState = mod => ({ classAlias: mod?.classAlias ?? null, regs: mod?.regs || {}, replayObjective: mod?.replayObjective || null });
+        if (!sameSnapshot(coinState(current), coinState(expected))) {
+          throw `${item.root} coin object #${item.index} changed after the scan; scan again before applying`;
+        }
+      }
+      checkedCoins++;
+      if (checkedCoins % 120 === 0 || checkedCoins === coinChanges.length) {
+        yield { stage: 'Checking Pickup/barrel/Totem snapshots', current: checkedCoins, total: coinChanges.length, label: item.root };
+      }
+    }
+    const senseiChecks = plan.senseiChecks || [];
+    for (let index = 0; index < senseiChecks.length; index++) {
+      const check = senseiChecks[index];
+      const current = modFor(project, check.wad, check.index);
+      const currentState = { regs: current?.regs || {}, texts: current?.texts || {}, replayObjective: current?.replayObjective || null };
+      if (!sameSnapshot(currentState, check.state)) {
+        throw `${check.root || check.wad} Sensei_MissionSelect #${check.index} changed after the scan; scan again before applying`;
+      }
+      if ((index + 1) % 60 === 0 || index + 1 === senseiChecks.length) {
+        yield { stage: 'Checking Sensei objective snapshots', current: index + 1, total: senseiChecks.length, label: check.root || check.wad };
+      }
+    }
     if (coinChanges.length && typeof ensureClass !== 'function') throw new Error('class import service is not available');
-    const aliasMap = new Map();
+
+    const importTasks = new Map();
     for (const item of coinChanges) {
       if (item.desiredClass === item.originalClass) continue;
       const targetKey = item.wad + '|' + item.desiredClass;
-      if (aliasMap.has(targetKey)) continue;
+      if (!importTasks.has(targetKey)) importTasks.set(targetKey, item);
+    }
+    const aliasMap = new Map();
+    let importedCount = 0;
+    for (const [targetKey, item] of importTasks) {
       const sources = classSources || plan.classSources;
       const donor = sources instanceof Map ? sources.get(item.desiredClass) : sources?.[item.desiredClass];
       if (!donor?.wad) throw new Error(item.root + ': no loaded donor source for ' + item.desiredClass);
@@ -700,6 +791,8 @@ export function applyReplayObjectivePlan(project, plan, { getWad, EC, ensureClas
       const op = operations.find(value => value?.from?.w === donor.wad && value?.from?.name === item.desiredClass);
       const variant = op && (op.variants || []).find(value => value && value.name === item.desiredClass);
       aliasMap.set(targetKey, variant?.alias || item.desiredClass);
+      importedCount++;
+      yield { stage: 'Importing pickup/barrel classes', current: importedCount, total: importTasks.size, label: item.wad + ' · ' + item.desiredClass };
     }
 
     const changedEntities = new Map();
@@ -728,8 +821,13 @@ export function applyReplayObjectivePlan(project, plan, { getWad, EC, ensureClas
       if (!Object.keys(mod.regs).length) delete mod.regs;
       changedEntities.set(item.wad + '#' + item.index, { level: item.level, index: item.index, class: item.desiredClass, red: item.red });
     };
+    let writtenCoins = 0;
     for (const item of coinChanges) {
       if (coinItemNeedsWrite(item)) writeCoin(item);
+      writtenCoins++;
+      if (writtenCoins % 100 === 0 || writtenCoins === coinChanges.length) {
+        yield { stage: 'Applying pickup/barrel/Totem changes', current: writtenCoins, total: coinChanges.length, label: item.level + ' · #' + item.index };
+      }
     }
 
     const writeSensei = item => {
@@ -745,14 +843,39 @@ export function applyReplayObjectivePlan(project, plan, { getWad, EC, ensureClas
         mod.texts[String(text.slot)] = { owner: text.owner, slot: text.slot, ownerKind: text.ownerKind || 'data', allowEmptyPointer: !!text.allowEmptyPointer, value: text.value };
       }
     };
-    for (const item of [...plan.huntChanges, ...plan.scalarChanges]) writeSensei(item);
+    const senseiWrites = [...plan.huntChanges, ...plan.scalarChanges];
+    let writtenSensei = 0;
+    for (const item of senseiWrites) {
+      writeSensei(item);
+      writtenSensei++;
+      if (writtenSensei % 60 === 0 || writtenSensei === senseiWrites.length) {
+        yield { stage: 'Applying Hunt and time/high-score targets', current: writtenSensei, total: senseiWrites.length, label: item.root };
+      }
+    }
+    const missionRegisterWrites = missionTypeChanges.length * 2;
+    let writtenMissionRegisters = 0;
     for (const item of missionTypeChanges) {
       writeSensei({ wad: item.wad, index: item.index, register: item.typeReg, baseValue: item.baseType, newValue: item.newType, textEdits: [] });
+      writtenMissionRegisters++;
+      if (writtenMissionRegisters % 40 === 0) {
+        yield { stage: 'Applying mission-type registers', current: writtenMissionRegisters, total: missionRegisterWrites, label: item.root };
+      }
       writeSensei({ wad: item.wad, index: item.index, register: item.valueReg, baseValue: item.baseSlotValue, newValue: item.newValue, textEdits: item.textEdits || [] });
+      writtenMissionRegisters++;
+      if (writtenMissionRegisters % 40 === 0 || writtenMissionRegisters === missionRegisterWrites) {
+        yield { stage: 'Applying mission-type registers', current: writtenMissionRegisters, total: missionRegisterWrites, label: item.root };
+      }
     }
 
-    const afterWads = new Map(targetWads.map(wad => [wad, clone(project.wads?.[wad] || null)]));
-    const afterWadsJson = new Map([...afterWads].map(([wad, value]) => [wad, JSON.stringify(value)]));
+    const afterWads = new Map();
+    const afterWadsJson = new Map();
+    for (let index = 0; index < targetWads.length; index++) {
+      const wad = targetWads[index];
+      const value = clone(project.wads?.[wad] || null);
+      afterWads.set(wad, value);
+      afterWadsJson.set(wad, JSON.stringify(value));
+      yield { stage: 'Finalising undo snapshots', current: index + 1, total: targetWads.length, label: wad };
+    }
     const beforeDependenciesJson = JSON.stringify(beforeDependencies);
     const afterDependencies = clone(project.dependencies || null);
     const afterDependenciesJson = JSON.stringify(afterDependencies);
@@ -788,6 +911,14 @@ export function applyReplayObjectivePlan(project, plan, { getWad, EC, ensureClas
   }
 }
 
+export function applyReplayObjectivePlan(project, plan, options = {}) {
+  return drainRandomizerApplySteps(applyReplayObjectivePlanSteps(project, plan, options));
+}
+
+export function applyReplayObjectivePlanAsync(project, plan, options = {}, runtime = {}) {
+  return runRandomizerApplySteps(applyReplayObjectivePlanSteps(project, plan, options), runtime);
+}
+
 function escapeHtml(value) {
   return String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
 }
@@ -807,13 +938,14 @@ export function installReplayObjectiveRandomizer({ Viewer, EC, getProject, getWa
       <button id="ro_apply" disabled>Apply assignments and coin changes</button>
       <button id="ro_undo" disabled>Undo last apply</button>
     </div>
+    <div id="ro_progress" style="display:none;margin:6px 0;padding:7px;background:#111820;border:1px solid #344;border-radius:5px"><div style="display:flex;gap:8px;align-items:center"><progress id="ro_progress_bar" max="100" value="0" style="flex:1;height:12px"></progress><button id="ro_cancel_scan">Cancel scan</button></div><div id="ro_progress_label" style="color:#9ab;font-size:11px;margin-top:4px" aria-live="polite">Preparing scan</div></div>
     <div id="ro_status" style="white-space:pre-wrap;color:#fc6;margin:7px 0">Scan MissionSelectDoors above first. Load every volume containing the replay destinations and their streamed levels, then scan replay objectives.</div>
     <div id="ro_preview" style="overflow:auto"></div>
     <details id="ro_exclusions" style="margin-top:12px"><summary style="cursor:pointer;color:#9ab">Replay-objective exclusions and scan notes</summary><div id="ro_exclusion_list" style="white-space:pre-wrap;color:#9aa;margin-top:6px"></div></details>
     <div style="margin-top:12px;color:#899;font-size:11px;line-height:1.45">When mission-type randomization is enabled, the two objective slots on each level receive distinct eligible mission types. A Red Coin assignment promotes existing pickup/barrel instances using the copied mission-goal classes; a non-Red-Coin assignment restores mission-goal variants to their base pickup/barrel classes. Each Red Coin objective remains 10 with 11 spawn positions. Class imports, register writes and target text updates are applied transactionally and can be undone before saving. Uncheck the option to retain the retail mission types and only reroll existing objective values/placements.</div>
   `);
 
-  let scanResult = null, plan = null;
+  let scanResult = null, plan = null, scanTask = null;
   const undoStack = [];
   const status = message => { const node = Viewer.$('ro_status'); if (node) node.textContent = message; };
   function renderExclusions() {
@@ -871,22 +1003,46 @@ export function installReplayObjectiveRandomizer({ Viewer, EC, getProject, getWa
     const generatedHuntCount = (plan.rootSummaries || []).filter(root => root.hunt?.generated).length;
     node.innerHTML = `<div style="margin:5px 0 6px;color:#9ab;font-size:12px">Seed: ${escapeHtml(plan.seed)}. ${typeCount} objective slots planned across ${assignedLevelCount} level(s); ${activeRedRoots} Red Coin objective(s) with 11 / 10 placements; ${preservedHuntCount} existing Hunt target(s) preserved; ${generatedHuntCount} Hunt goal(s) generated with a safety buffer of 3; ${scalarItems.length} time/high-score target(s); ${plan.coinChanges.filter(item => item.red).length} red-coin placements planned in total.</div><p style="margin:0 0 10px;color:#fc6;font-size:12px"><b>Preview only:</b> no replay mission or pickup/barrel has changed yet. Click the <b>Apply ... mission slots + ... edits</b> button, then save the project and build the patched VOL files.</p>${blocked}<table style="border-collapse:collapse;width:min(1100px,100%);font-size:12px"><thead><tr style="color:#9ab;text-align:left"><th style="padding:5px;border-bottom:1px solid #445">Replay level</th><th style="padding:5px;border-bottom:1px solid #445">Streams</th><th style="padding:5px;border-bottom:1px solid #445">Mission types</th><th style="padding:5px;border-bottom:1px solid #445">Red coins</th><th style="padding:5px;border-bottom:1px solid #445">Hunt target</th></tr></thead><tbody>${rows}</tbody></table><details style="margin-top:9px"><summary style="cursor:pointer;color:#9ab">Hunt enemy lists by class</summary><div style="overflow:auto;margin-top:6px"><table style="border-collapse:collapse;width:100%;font-size:12px"><thead><tr style="color:#9ab;text-align:left"><th style="padding:5px;border-bottom:1px solid #445">Level</th><th style="padding:5px;border-bottom:1px solid #445">Counted enemies</th></tr></thead><tbody>${huntDetailRows}</tbody></table></div></details><details style="margin-top:9px"><summary style="cursor:pointer;color:#9ab">Time Attack / high-score baseline and variation details</summary><div style="overflow:auto;margin-top:6px"><table style="border-collapse:collapse;width:100%;font-size:12px"><thead><tr style="color:#9ab;text-align:left"><th style="padding:5px;border-bottom:1px solid #445">Level</th><th style="padding:5px;border-bottom:1px solid #445">Objective</th><th style="padding:5px;border-bottom:1px solid #445;text-align:right">Baseline</th><th style="padding:5px;border-bottom:1px solid #445;text-align:right">New target</th><th style="padding:5px;border-bottom:1px solid #445">Source</th><th style="padding:5px;border-bottom:1px solid #445;text-align:right">Variance</th></tr></thead><tbody>${scalarRows}</tbody></table></div></details>`;
   }
-  function scan() {
+  const updateProgress = progress => {
+    const wrap = Viewer.$('ro_progress'), bar = Viewer.$('ro_progress_bar'), label = Viewer.$('ro_progress_label');
+    if (!wrap || !bar || !label) return;
+    wrap.style.display = 'block';
+    const total = Math.max(1, Number(progress.total) || 1), current = Math.max(0, Number(progress.current) || 0);
+    bar.value = Math.max(0, Math.min(100, Math.round(current / total * 100)));
+    label.textContent = (progress.stage || 'Working') + ' · ' + current + ' / ' + total + (progress.label ? ' · ' + progress.label : '');
+  };
+  const hideProgress = () => { const node = Viewer.$('ro_progress'); if (node) node.style.display = 'none'; };
+  function cancelScan() {
+    if (!scanTask) return false;
+    const task = scanTask; scanTask = null; task.cancel();
+    Viewer.$('ro_scan').disabled = false; hideProgress();
+    status('Replay-objective scan cancelled. No project changes were made.');
+    return true;
+  }
+  async function scan() {
+    if (scanTask) return null;
     scanResult = null; plan = null;
+    Viewer.$('ro_scan').disabled = true;
     Viewer.$('ro_generate').disabled = true; Viewer.$('ro_apply').disabled = true; Viewer.$('ro_apply').textContent = 'Apply assignments and coin changes'; Viewer.$('ro_undo').disabled = undoStack.length === 0;
     const mission = typeof getMissionScan === 'function' ? getMissionScan() : null;
     if (!mission?.records?.length || !mission.ready) {
+      Viewer.$('ro_scan').disabled = false;
       status('Scan MissionSelectDoors above first, and load all five source volumes plus every referenced StreamNextArea / SetNextArea destination before scanning objectives.');
       return null;
     }
+    status('Preparing loaded LCS files for a background objective scan…');
+    const task = startRandomizerWorker({ task: 'objective-scan', Viewer, project: getProject(), payload: { missionRecords: mission.records }, onProgress: updateProgress,
+      fallback: () => scanReplayObjectiveRandomizer({ Viewer, EC, getWad, project: getProject(), missionRecords: mission.records, instanceReader }) });
+    scanTask = task;
     try {
-      scanResult = scanReplayObjectiveRandomizer({ Viewer, EC, getWad, project: getProject(), missionRecords: mission.records, instanceReader });
+      scanResult = await task.promise;
+      if (scanTask !== task) return null;
       const coinRoots = scanResult.roots;
       const readyCoins = coinRoots.filter(root => root.coins && root.coins.candidates.length >= 11 && !root.coins.unsafeExistingRed.length && !root.coins.donorMissing?.length && !root.missingStreams.length && !root.invalidStreams.length).length;
       const hunts = scanResult.roots.filter(root => (root.hunt?.enemies?.length || 0) > 3).length;
       const timeSlots = scanResult.roots.filter(root => STANDARD_TIME_BASELINES_SECONDS[root.target] != null
         || scanResult.senseiTargets.some(item => item.root === root.target && item.slot.type === 1 && item.slot.value > 0)).length;
-      const targetVolumes = coinRoots.flatMap(root => (root.coins?.candidates || []).map(item => scanResult.levels.get(item.level)?.volume).filter(Boolean));
+      const targetVolumes = coinRoots.flatMap(root => (root.coins?.candidates || []).map(item => item.volume).filter(Boolean));
       const donorNames = new Set(coinRoots.flatMap(root => (root.coins?.candidates || []).flatMap(item => {
         if (item.kind === 'pickup') return item.originalClass === 'Pickup_MissionGoal' ? ['Pickup'] : ['Pickup_MissionGoal'];
         if (item.kind === 'barrel') return item.originalClass === MISSION_GOAL_BARREL
@@ -905,9 +1061,14 @@ export function installReplayObjectiveRandomizer({ Viewer, EC, getProject, getWa
       renderExclusions(); renderPreview();
       return scanResult;
     } catch (error) {
-      status('Replay-objective scan failed: ' + (error?.message || error)); console.error(error); return null;
+      if (!error?.cancelled) { status('Replay-objective scan failed: ' + (error?.message || error)); console.error(error); }
+      return null;
+    } finally {
+      if (scanTask === task) scanTask = null;
+      hideProgress(); Viewer.$('ro_scan').disabled = false;
     }
   }
+
   function generate() {
     if (!scanResult || !scanResult.ready) return null;
     try {
@@ -927,18 +1088,58 @@ export function installReplayObjectiveRandomizer({ Viewer, EC, getProject, getWa
       return plan;
     } catch (error) { status('Could not generate replay-objective changes: ' + (error?.message || error)); return null; }
   }
-  function apply() {
-    if (!plan) return null;
+  let objectiveApplyActive = false;
+  async function apply() {
+    if (!plan || objectiveApplyActive) return null;
+    objectiveApplyActive = true;
+    const applyButton = Viewer.$('ro_apply');
+    const generateButton = Viewer.$('ro_generate');
+    applyButton.disabled = true;
+    generateButton.disabled = true;
+    let applyTask = null;
+    const progress = createRandomizerApplyOverlay({
+      title: 'Applying replay-objective changes',
+      description: 'Checking the scanned project snapshots and importing required pickup/barrel classes in a background worker. The live project is only changed when the complete transaction is ready.',
+      onCancel: () => applyTask?.cancel()
+    });
+    status('Applying replay-objective changes in a background worker…');
     try {
-      const batch = applyReplayObjectivePlan(getProject(), plan, { getWad, EC, ensureClass, invalidateClassChecks, classSources: scanResult.classSources });
+      applyTask = startRandomizerApplyWorker({
+        task: 'objective-apply', Viewer, project: getProject(), plan,
+        classSources: scanResult.classSources, avlOk, invalidateClassChecks,
+        onProgress: value => progress.update(value),
+        fallback: runtime => applyReplayObjectivePlanAsync(getProject(), plan,
+          { getWad, EC, ensureClass, invalidateClassChecks, classSources: scanResult.classSources }, runtime)
+      });
+      const workerResult = await applyTask.promise;
+      const batch = applyTask.commit(workerResult);
       undoStack.push(batch);
       summary(); if (typeof Viewer.refresh === 'function') Viewer.refresh();
       Viewer.$('ro_generate').disabled = true; Viewer.$('ro_apply').disabled = true; Viewer.$('ro_apply').textContent = 'Applied — Save project and Build'; Viewer.$('ro_undo').disabled = false;
       status('Applied ' + batch.appliedMissionTypeSlots + ' Sensei objective-type/value slot(s), ' + batch.appliedCoins + ' pickup/barrel/Totem coin-object change(s) and ' + batch.appliedTimeOrScoreTargets + ' time/high-score target(s) across ' + batch.levels + ' LCS files. The mission type is written to the Sensei objective register, not the MissionSelectDoor destination string. Mission types are unique per level; Red Coin uses 11 placements for a goal of 10. Save the project, then Build patched .vol.');
       return batch;
-    } catch (error) { status('Could not apply replay-objective changes: ' + (error?.message || error)); console.error(error); return null; }
+    } catch (error) {
+      if (error?.cancelled) {
+        status('Replay-objective Apply was cancelled. The background transaction was stopped before commit, so the open project is unchanged. The preview is still available to try again.');
+        applyButton.disabled = false;
+        applyButton.textContent = 'Apply assignments and coin changes';
+        generateButton.disabled = false;
+      } else {
+        status('Could not apply replay-objective changes: ' + (error?.message || error));
+        console.error(error);
+        applyButton.disabled = false;
+        generateButton.disabled = false;
+      }
+      return null;
+    } finally {
+      progress.close();
+      applyTask = null;
+      objectiveApplyActive = false;
+    }
   }
+
   function reset() {
+    cancelScan();
     scanResult = null; plan = null; undoStack.length = 0;
     Viewer.$('ro_generate').disabled = true; Viewer.$('ro_apply').disabled = true; Viewer.$('ro_apply').textContent = 'Apply assignments and coin changes'; Viewer.$('ro_undo').disabled = true;
     status('Project or archive set changed. Scan MissionSelectDoors above, then scan replay objectives again.');
@@ -954,10 +1155,12 @@ export function installReplayObjectiveRandomizer({ Viewer, EC, getProject, getWa
     status('Reverted the most recent replay-objective batch. Rescan before generating another one.'); renderPreview(); renderExclusions(); return true;
   }
   Viewer.$('ro_scan').onclick = scan;
+  Viewer.$('ro_cancel_scan').onclick = cancelScan;
   Viewer.$('ro_generate').onclick = generate;
   Viewer.$('ro_apply').onclick = apply;
   Viewer.$('ro_undo').onclick = undo;
   if (typeof Viewer.subscribeFilesChanged === 'function') Viewer.subscribeFilesChanged(() => {
+    cancelScan();
     scanResult = null; plan = null; undoStack.length = 0;
     Viewer.$('ro_generate').disabled = true; Viewer.$('ro_apply').disabled = true; Viewer.$('ro_apply').textContent = 'Apply assignments and coin changes'; Viewer.$('ro_undo').disabled = true;
     status('Archive files changed. Scan MissionSelectDoors and replay objectives again.'); renderPreview(); renderExclusions();

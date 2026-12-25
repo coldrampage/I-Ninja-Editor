@@ -1332,12 +1332,13 @@ export function installEntityEditor({
         }
         return '<div>r' + k + ' <input type=number id=ed_r' + k + ' data-k=' + k + ' value=' + value + ' style="width:100px"> <span class=h>music cue index; load ' + Viewer.esc((String(R.w || '').match(/^(\d+)-/) || [,'?'])[1] + '-99.LCS') + ' to resolve cue names</span></div>';
       }
-      // These class-specific integer meanings are confirmed by the mission
-      // select/boss select instances and the user's in-game register testing.
-      if (e.n === 'RanxBlocker' && k === 3) {
-        const value = raw >>> 0, labels = BELTS.map((name, v) => '<option value="' + v + '"' + (v === value ? ' selected' : '') + '>' + v + ' · ' + name + ' belt</option>').join('');
-        const unknown = value > 4 ? '<option value="' + value + '" selected>' + value + ' · unknown belt</option>' : '';
-        return '<div>r' + k + ' <select data-ranx-belt-k="' + k + '">' + unknown + labels + '</select> <span class=h>belt level · 0–4 (yellow to black)</span></div>';
+      // RanxBlocker R3 is read by its script as an offset: clamp(1, Save_GetVar(23) + R3 - 1, 5).
+      // Private source variants retain the same script and register contract. Retail levels use 0..2.
+      if (/^RanxBlocker(?:__source_.+)?$/i.test(e.n) && k === 3) {
+        const value = raw >>> 0, choices = ['0 · no offset', '1 · +1 variant', '2 · +2 variants'];
+        const labels = choices.map((label, v) => '<option value="' + v + '"' + (v === value ? ' selected' : '') + '>' + label + '</option>').join('');
+        const unknown = value > 2 ? '<option value="' + value + '" selected>' + value + ' · outside known retail range</option>' : '';
+        return '<div>r' + k + ' <select data-ranx-variant-offset-k="' + k + '">' + unknown + labels + '</select> <span class=h>model-variant offset · script combines R3 with Save_GetVar(23), then clamps to variants 1–5; stock R3 values are 0–2</span></div>';
       }
       if (e.n === 'Sensei_MissionSelect' && (k === 3 || k === 6)) {
         const value = raw >>> 0, otherTypeReg = k === 3 ? 6 : 3, otherType = missionRegisterValue(R, otherTypeReg);
@@ -1465,7 +1466,7 @@ export function installEntityEditor({
     S.querySelectorAll('select[data-music-k]').forEach(i => i.onchange = () => setReg(R, +i.dataset.musicK, +i.value));
     S.querySelectorAll('select[data-mission-type-k]').forEach(i => i.onchange = () => setReg(R, +i.dataset.missionTypeK, +i.value));
     S.querySelectorAll('select[data-belt-lock-k]').forEach(i => i.onchange = () => setReg(R, +i.dataset.beltLockK, +i.value));
-    S.querySelectorAll('select[data-ranx-belt-k]').forEach(i => i.onchange = () => setReg(R, +i.dataset.ranxBeltK, +i.value));
+    S.querySelectorAll('select[data-ranx-variant-offset-k]').forEach(i => i.onchange = () => setReg(R, +i.dataset.ranxVariantOffsetK, +i.value));
     S.querySelectorAll('[data-text-slot]').forEach(i => { const commit = () => { setText(R, +i.dataset.textOwner, +i.dataset.textSlot, i.value, i.dataset.textKind || 'data', i.dataset.textAllowEmpty === '1'); if (i.dataset.musicCueName === '1') update(); }; i.onchange = commit; });
     S.querySelectorAll('select[data-sound-slot]').forEach(i => i.onchange = () => {
       const option = Array.from(i.options || []).find(o => String(o.value) === String(i.value));

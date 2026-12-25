@@ -1,4 +1,7 @@
 import { instances, analyseStrats } from './vol-core.js?v=step216-bundle-textures-1024';
+import { startRandomizerWorker } from './randomizer-worker-client.js?v=step260-ranxblocker-model-r3';
+import { drainRandomizerApplySteps, runRandomizerApplySteps, createRandomizerApplyOverlay } from './randomizer-apply-runtime.js?v=step260-ranxblocker-model-r3';
+import { startRandomizerApplyWorker } from './randomizer-apply-worker-client.js?v=step259-apply-worker-client';
 
 const EXPECTED_VOLUMES = [10, 20, 30, 40, 50];
 const OBJECTIVE_REGISTERS = [3, 4, 6, 7];
@@ -266,7 +269,7 @@ function makeDoorRecord({ entity, wad, levelId, S, project }) {
   return { index: entity.i, init: inst.init, slot, target: String(target), baseTarget: base, p: entity.p };
 }
 
-export function scanMissionRandomizer({ Viewer, EC, getWad, project = {}, instanceReader = instances, scriptAnalyser = analyseStrats }) {
+export function scanMissionRandomizer({ Viewer, EC, getWad, project = {}, instanceReader = instances, scriptAnalyser = analyseStrats, onProgress = () => {} }) {
   const loadedLcsFiles = (Viewer.files || []).filter(file => LEVEL_WAD.test(String(file.name || '')) && !file.projectBuildOutput && !file.projectPreviewTarget);
   const files = loadedLcsFiles.filter(file => volumeNumber(file.vol) != null);
   const loadedLcsById = new Map();
@@ -277,7 +280,9 @@ export function scanMissionRandomizer({ Viewer, EC, getWad, project = {}, instan
   const foundVolumes = new Set(files.map(file => volumeNumber(file.vol)));
   const missingVolumes = EXPECTED_VOLUMES.filter(number => !foundVolumes.has(number));
   const levels = new Map(), errors = [];
-  for (const file of files) {
+  for (let fileIndex = 0; fileIndex < files.length; fileIndex++) {
+    const file = files[fileIndex];
+    onProgress({ stage: 'Reading mission levels', current: fileIndex + 1, total: files.length, label: file.name });
     const match = LEVEL_WAD.exec(file.name), id = match && match[1];
     if (!id || levels.has(id)) continue;
     try {
@@ -298,7 +303,9 @@ export function scanMissionRandomizer({ Viewer, EC, getWad, project = {}, instan
   const targetGuardianCache = new Map(), unverifiedDestinations = new Set();
   const records = [], excluded = [];
   let doorCount = 0, senseiCount = 0;
+  let pairingIndex = 0;
   for (const level of levels.values()) {
+    onProgress({ stage: 'Pairing mission doors and Senseis', current: ++pairingIndex, total: levels.size, label: level.id });
     const doors = level.entities.filter(entity => entity.n === 'MissionSelectDoor');
     const senseis = level.entities.filter(entity => entity.n === 'Sensei_MissionSelect');
     doorCount += doors.length; senseiCount += senseis.length;
@@ -370,6 +377,7 @@ export function scanMissionRandomizer({ Viewer, EC, getWad, project = {}, instan
     }
   }
   records.sort((a, b) => a.volume.localeCompare(b.volume, undefined, { numeric: true }) || a.level.localeCompare(b.level, undefined, { numeric: true }) || a.door.index - b.door.index);
+  onProgress({ stage: 'Mission scan complete', current: 1, total: 1, label: records.length + ' paired mission slots' });
   return {
     records, excluded, errors, missingVolumes, unverifiedDestinations: [...unverifiedDestinations].sort(),
     volumeNames: [...foundVolumes].sort((a, b) => a - b).map(number => number + '.vol'),
@@ -499,18 +507,33 @@ function isEnemyArenaSource(file) {
   return DONOR_ARENA_WADS.has(String(file && file.name || '').toUpperCase());
 }
 
-export function scanEnemyRandomizer({ Viewer, EC, getWad, project = {}, instanceReader = instances, donorRoster = ENEMY_DONOR_ROSTER }) {
+function indexLinksByEntity(links) {
+  const byEntity = new Map();
+  for (const link of links || []) {
+    if (!link || !Number.isInteger(link[0])) continue;
+    const entity = link[0];
+    let list = byEntity.get(entity);
+    if (!list) byEntity.set(entity, list = []);
+    list.push(link);
+  }
+  return byEntity;
+}
+
+export function scanEnemyRandomizer({ Viewer, EC, getWad, project = {}, instanceReader = instances, donorRoster = ENEMY_DONOR_ROSTER, onProgress = () => {} }) {
   const files = (Viewer.files || []).filter(file => LEVEL_WAD.test(String(file && file.name || ''))
     && !file.projectBuildOutput && !file.projectPreviewTarget);
   const filesByName = new Map(files.map(file => [String(file.name).toLowerCase(), file]));
   const errors = [], excluded = [], missingDonors = [];
   const donorByName = new Map();
+  const donorLevelCache = new Map();
 
   // Verify the donor levels themselves on every scan. A class name in a class
   // table alone is not enough: it must also be represented by a real arena
   // enemy instance so the source is known to be the intended combat-arena copy.
-  for (const donor of donorRoster) {
+  for (let donorIndex = 0; donorIndex < donorRoster.length; donorIndex++) {
+    const donor = donorRoster[donorIndex];
     const name = String(donor && donor.name || ''), wadName = String(donor && donor.wad || '');
+    onProgress({ stage: 'Verifying enemy donors', current: donorIndex + 1, total: donorRoster.length, label: name || wadName });
     if (!name || !wadName || PROTECTED_ENEMY_CLASS.test(name) || !ENEMY_DONOR_NAMES.has(name)) {
       errors.push('invalid or protected donor roster entry: ' + name);
       continue;
@@ -518,9 +541,14 @@ export function scanEnemyRandomizer({ Viewer, EC, getWad, project = {}, instance
     const file = filesByName.get(wadName.toLowerCase());
     if (!file) { missingDonors.push(wadName); continue; }
     try {
-      const wad = getWad(wadName), S = wad && wad.A && wad.B && EC.SrcCtx(wad.A, wad.B, file);
-      if (!S || !S.w) throw new Error('could not parse donor LCS');
-      const entities = instanceReader(wad.A, wad.B, file);
+      let donorLevel = donorLevelCache.get(wadName.toLowerCase());
+      if (!donorLevel) {
+        const wad = getWad(wadName), S = wad && wad.A && wad.B && EC.SrcCtx(wad.A, wad.B, file);
+        if (!S || !S.w) throw new Error('could not parse donor LCS');
+        donorLevel = { S, entities: instanceReader(wad.A, wad.B, file) };
+        donorLevelCache.set(wadName.toLowerCase(), donorLevel);
+      }
+      const { S, entities } = donorLevel;
       const instancesForName = entities.filter(entity => entity.n === name);
       if (!instancesForName.length) throw new Error('no instantiated ' + name + ' enemy in ' + wadName);
       const counts = new Set();
@@ -540,9 +568,12 @@ export function scanEnemyRandomizer({ Viewer, EC, getWad, project = {}, instance
   const donorCounts = Object.fromEntries(donorPool.map(donor => [donor.name, donor.ninit]));
   const records = [], classCounts = Object.create(null), protectedCounts = Object.create(null);
   let scannedLevels = 0;
+  const targetFiles = files.filter(file => !isEnemyArenaSource(file));
+  let targetFileIndex = 0;
   for (const file of files) {
     // These are the two read-only donor arenas, not randomization targets.
     if (isEnemyArenaSource(file)) continue;
+    onProgress({ stage: 'Scanning enemy placements', current: ++targetFileIndex, total: targetFiles.length, label: file.name });
     scannedLevels++;
     const levelMatch = LEVEL_WAD.exec(String(file.name));
     const level = levelMatch ? levelMatch[1] : String(file.name).replace(/\.LCS$/i, '');
@@ -552,6 +583,9 @@ export function scanEnemyRandomizer({ Viewer, EC, getWad, project = {}, instance
       if (!wad || !wad.A || !wad.B) throw new Error('could not read this LCS WAD');
       const entities = instanceReader(wad.A, wad.B, file), S = EC.SrcCtx(wad.A, wad.B, file);
       if (!S || !S.w) throw new Error('could not parse STRAT instances');
+      const linksByEntity = indexLinksByEntity(S.w.links);
+      const dataView = new DataView(S.A.buffer, S.A.byteOffset, S.A.byteLength);
+      let baseFingerprint = null;
       // Level-specific 10-01 override: Ranx attached to the EnemyGenerator are
       // genuine hunt-objective enemies. The four unlinked Ranx are spawned by
       // breakable platforms and must not count toward the hunt objective.
@@ -563,8 +597,7 @@ export function scanEnemyRandomizer({ Viewer, EC, getWad, project = {}, instance
           const generatorInstance = S.w.instances[generator.i];
           const generatorClass = generatorInstance && S.w.classes[generatorInstance.cls];
           if (!generatorInstance || !generatorClass || !Number.isInteger(generatorClass.ninit)) continue;
-          for (const link of S.w.links) {
-            if (link[0] !== generator.i) continue;
+          for (const link of linksByEntity.get(generator.i) || []) {
             const register = Number(link[1]);
             if (!Number.isInteger(register) || register < 0 || register >= generatorClass.ninit) continue;
             const slot = generatorInstance.init + register * 4;
@@ -625,7 +658,7 @@ export function scanEnemyRandomizer({ Viewer, EC, getWad, project = {}, instance
         // Link-table registers can refer to level-specific instance indices.
         // A class swap could reinterpret those references, so keep such special
         // instances unchanged rather than risking a broken trigger/owner link.
-        const linkRegisters = S.w.links.filter(link => link[0] === entity.i).map(link => link[1]);
+        const linkRegisters = (linksByEntity.get(entity.i) || []).map(link => link[1]);
         if (linkRegisters.length) {
           excluded.push({ level, entity: entity.i, name: className, reason: 'one or more registers link to another level instance; kept unchanged to protect level-specific wiring' });
           continue;
@@ -635,8 +668,8 @@ export function scanEnemyRandomizer({ Viewer, EC, getWad, project = {}, instance
           excluded.push({ level, entity: entity.i, name: className, reason: 'no different donor enemy has a compatible register layout or a verified R0-only spawn-flag layout' });
           continue;
         }
-        const dataView = new DataView(S.A.buffer, S.A.byteOffset, S.A.byteLength);
         const shapeSlot = instance.off + 0x34, pathSlot = instance.off + 0x30;
+        if (!baseFingerprint) baseFingerprint = { A: EC.fnv(S.A), B: EC.fnv(S.B) };
         records.push({
           key: wadName + '#' + entity.i,
           level, wad: wadName, volume,
@@ -650,7 +683,7 @@ export function scanEnemyRandomizer({ Viewer, EC, getWad, project = {}, instance
           shapeLinked: S.w.rel.has(shapeSlot),
           pathPtr: dataView.getUint32(pathSlot, true),
           pathLinked: S.w.rel.has(pathSlot),
-          baseFingerprint: { A: EC.fnv(S.A), B: EC.fnv(S.B) },
+          baseFingerprint,
           modJson: JSON.stringify(mod || null)
         });
       }
@@ -660,6 +693,7 @@ export function scanEnemyRandomizer({ Viewer, EC, getWad, project = {}, instance
   }
   records.sort((a, b) => String(a.volume || '').localeCompare(String(b.volume || ''), undefined, { numeric: true })
     || a.level.localeCompare(b.level, undefined, { numeric: true }) || a.index - b.index);
+  onProgress({ stage: 'Enemy scan complete', current: 1, total: 1, label: records.length + ' eligible enemy instances' });
   return {
     records, excluded, errors, missingDonors: [...new Set(missingDonors)], donorPool, donorCounts,
     protectedCounts, classCounts, scannedLevels,
@@ -685,19 +719,29 @@ export function createEnemyShuffle(records, seed = '') {
       // truncation; this is their only register and controls spawner mode.
       postSwapRegs[String(donorSpawnRegister)] = spawnFlag;
     }
-    // RanxBlocker R3 is a belt selector, not the old enemy's R3. Assign it
-    // only after the destination class has been installed and its registers resized.
-    if (donor.name === 'RanxBlocker') postSwapRegs['3'] = Math.floor(rng() * 5);
+    // RanxBlocker R3 is a relative model-variant offset, not a direct colour
+    // number. The donor script adds it to Save_GetVar(23), subtracts one and
+    // clamps the result to variants 1..5. Retail instances use offsets 0..2.
+    // Assign it only after the destination class has been installed/resized.
+    if (donor.name === 'RanxBlocker') postSwapRegs['3'] = Math.floor(rng() * 3);
     return { source, donor, postSwapRegs };
   });
 }
 
-function assertEnemyRecordFresh(project, getWad, EC, record) {
+function assertEnemyRecordFresh(project, getWad, EC, record, fingerprintCache = new Map()) {
   if (enemyProjectModJson(project, record.wad, record.index) !== record.modJson) {
     throw record.level + ' enemy #' + record.index + ' has changed in the project since the scan; scan again before applying';
   }
-  const wad = getWad(record.wad);
-  if (!wad || !wad.A || !wad.B || EC.fnv(wad.A) !== record.baseFingerprint.A || EC.fnv(wad.B) !== record.baseFingerprint.B) {
+  // Every enemy in one LCS shares the exact same archive fingerprint. Hashing
+  // both full decompressed WAD blocks for every placement made Apply scale as
+  // enemies × level-size; cache the fingerprint once per source LCS instead.
+  let fingerprint = fingerprintCache.get(record.wad);
+  if (!fingerprintCache.has(record.wad)) {
+    const wad = getWad(record.wad);
+    fingerprint = wad && wad.A && wad.B ? { A: EC.fnv(wad.A), B: EC.fnv(wad.B) } : null;
+    fingerprintCache.set(record.wad, fingerprint);
+  }
+  if (!fingerprint || fingerprint.A !== record.baseFingerprint.A || fingerprint.B !== record.baseFingerprint.B) {
     throw record.level + ' changed after the scan; scan again before applying';
   }
 }
@@ -710,7 +754,7 @@ function restoreProjectWads(project, snapshots) {
   }
 }
 
-export function applyEnemyShuffle(project, assignments, { getWad, EC, ensureClass, invalidateClassChecks = () => {} } = {}) {
+function* applyEnemyShuffleSteps(project, assignments, { getWad, EC, ensureClass, invalidateClassChecks = () => {} } = {}) {
   if (!project || typeof project !== 'object') throw new Error('an open project is required');
   if (typeof ensureClass !== 'function') throw new Error('the class importer is not available');
   const list = Array.isArray(assignments) ? assignments : [];
@@ -738,40 +782,61 @@ export function applyEnemyShuffle(project, assignments, { getWad, EC, ensureClas
       throw source.key + ' register snapshot is incomplete';
     }
     if (source.registers.some(value => !Number.isInteger(value) || value < 0 || value > 0xffffffff)) throw source.key + ' has an invalid register snapshot';
-    if (donor.name === 'RanxBlocker' && (!assignment.postSwapRegs || !Number.isInteger(assignment.postSwapRegs['3']) || assignment.postSwapRegs['3'] < 0 || assignment.postSwapRegs['3'] > 4)) {
-      throw source.key + ' has no valid post-swap RanxBlocker R3 belt assignment';
+    if (donor.name === 'RanxBlocker' && (!assignment.postSwapRegs || !Number.isInteger(assignment.postSwapRegs['3']) || assignment.postSwapRegs['3'] < 0 || assignment.postSwapRegs['3'] > 2)) {
+      throw source.key + ' has no valid post-swap RanxBlocker R3 variant-offset assignment';
     }
     if (R0_ONLY_ENEMY_DONORS.has(donor.name) && (donor.ninit !== 1
       || assignment.postSwapRegs?.['0'] !== sourceSpawnFlag)) {
       throw source.key + ' has no valid post-swap R0 spawner flag for one-register donor ' + donor.name;
     }
   }
-  // A batch is atomic: class import failure in one level rolls back every class
-  // import, dependency record and instance edit made by this operation.
+
+  // A batch is atomic: class import failure or cancellation in one level rolls
+  // back every class import, dependency record and instance edit made here.
   const targetWads = [...new Set(list.map(item => item.source.wad))];
-  const beforeWads = new Map(targetWads.map(wad => [wad, {
-    existed: !!(project.wads && Object.prototype.hasOwnProperty.call(project.wads, wad)),
-    value: project.wads && project.wads[wad] ? cloneValue(project.wads[wad]) : undefined
-  }]));
+  const beforeWads = new Map();
+  for (let index = 0; index < targetWads.length; index++) {
+    const wad = targetWads[index];
+    beforeWads.set(wad, {
+      existed: !!(project.wads && Object.prototype.hasOwnProperty.call(project.wads, wad)),
+      value: project.wads && project.wads[wad] ? cloneValue(project.wads[wad]) : undefined
+    });
+    yield { stage: 'Snapshotting target project levels', current: index + 1, total: targetWads.length, label: wad };
+  }
   const beforeDependencies = cloneValue(project.dependencies || null);
   try {
     const checked = new Set();
+    const fingerprintCache = new Map();
+    let checkedCount = 0;
     for (const { source } of list) {
       if (checked.has(source.key)) continue;
-      assertEnemyRecordFresh(project, getWad, EC, source);
+      assertEnemyRecordFresh(project, getWad, EC, source, fingerprintCache);
       checked.add(source.key);
+      checkedCount++;
+      if (checkedCount % 40 === 0 || checkedCount === list.length) {
+        yield { stage: 'Checking scan snapshots', current: checkedCount, total: list.length, label: source.level };
+      }
     }
-    const targetAlias = new Map();
+
+    const importTasks = new Map();
     for (const { source, donor } of list) {
       const key = source.wad + '|' + donor.wad + '|' + donor.name;
-      if (targetAlias.has(key)) continue;
+      if (!importTasks.has(key)) importTasks.set(key, { key, source, donor });
+    }
+    const targetAlias = new Map();
+    let importedCount = 0;
+    for (const { key, source, donor } of importTasks.values()) {
       const reason = ensureClass(source.wad, donor.wad, donor.name);
       if (reason) throw source.wad + ': could not import ' + donor.name + ' from ' + donor.wad + ': ' + reason;
       const ops = project.wads && project.wads[source.wad] && project.wads[source.wad].classes || [];
-      const plan = ops.find(item => item && item.from && item.from.w === donor.wad && item.from.name === donor.name);
-      const variant = plan && (plan.variants || []).find(item => item.name === donor.name);
+      const classPlan = ops.find(item => item && item.from && item.from.w === donor.wad && item.from.name === donor.name);
+      const variant = classPlan && (classPlan.variants || []).find(item => item.name === donor.name);
       targetAlias.set(key, variant && variant.alias || donor.name);
+      importedCount++;
+      yield { stage: 'Importing replacement enemy classes', current: importedCount, total: importTasks.size, label: source.level + ' · ' + donor.name };
     }
+
+    let writtenCount = 0;
     for (const { source, donor, postSwapRegs = {} } of list) {
       const wadProject = project.wads[source.wad];
       if (!wadProject) throw 'class importer did not create target project data for ' + source.wad;
@@ -784,7 +849,7 @@ export function applyEnemyShuffle(project, assignments, { getWad, EC, ensureClas
       // Rocket_Rax's spawner flag lives in R3, while normal enemies use R0.
       // The R0-only StrikeForceBallRanx/GuardDog/SpikeyBagaman donors receive
       // an explicit R0 override when their destination init array is shrunk.
-      // RanxBlocker R3 is randomized as a 0..4 belt selector after the swap.
+      // RanxBlocker R3 is randomized as a retail-range 0..2 model-variant offset.
       mod.classAlias = targetAlias.get(aliasKey);
       const sourceSpawnRegister = Number.isInteger(source.spawnRegister) ? source.spawnRegister : enemySpawnRegister(source.name);
       const sourceSpawnFlag = Number.isInteger(source.spawnFlag) ? source.spawnFlag : source.registers[sourceSpawnRegister];
@@ -795,11 +860,22 @@ export function applyEnemyShuffle(project, assignments, { getWad, EC, ensureClas
       }
       if (R0_ONLY_ENEMY_DONORS.has(donor.name)) mod.regs['0'] = postSwapRegs['0'];
       if (donor.name === 'RanxBlocker') mod.regs['3'] = postSwapRegs['3'];
+      writtenCount++;
+      if (writtenCount % 60 === 0 || writtenCount === list.length) {
+        yield { stage: 'Applying enemy replacements', current: writtenCount, total: list.length, label: source.level + ' · #' + source.index };
+      }
     }
-    const afterWads = new Map(targetWads.map(wad => [wad, cloneValue(project.wads && project.wads[wad] || null)]));
+
+    const afterWads = new Map();
+    const afterWadsJson = new Map();
+    for (let index = 0; index < targetWads.length; index++) {
+      const wad = targetWads[index];
+      const value = cloneValue(project.wads && project.wads[wad] || null);
+      afterWads.set(wad, value);
+      afterWadsJson.set(wad, JSON.stringify(value));
+      yield { stage: 'Finalising undo snapshots', current: index + 1, total: targetWads.length, label: wad };
+    }
     const afterDependencies = cloneValue(project.dependencies || null);
-    const afterWadsJson = new Map([...afterWads].map(([wad, value]) => [wad, JSON.stringify(value)]));
-    const beforeDependenciesJson = JSON.stringify(beforeDependencies);
     const afterDependenciesJson = JSON.stringify(afterDependencies);
     let undone = false;
     return {
@@ -828,6 +904,14 @@ export function applyEnemyShuffle(project, assignments, { getWad, EC, ensureClas
     invalidateClassChecks();
     throw error;
   }
+}
+
+export function applyEnemyShuffle(project, assignments, options = {}) {
+  return drainRandomizerApplySteps(applyEnemyShuffleSteps(project, assignments, options));
+}
+
+export function applyEnemyShuffleAsync(project, assignments, options = {}, runtime = {}) {
+  return runRandomizerApplySteps(applyEnemyShuffleSteps(project, assignments, options), runtime);
 }
 
 function ensureMod(project, wad, index, created) {
@@ -1012,13 +1096,14 @@ export function installMissionRandomizer({ Viewer, EC, getProject, getWad, summa
         <button id="mr_undo" disabled>Undo last apply</button>
       </div>
       <label id="mr_fallback_review" style="display:none;color:#fc6;font-size:12px;margin:5px 0"><input id="mr_confirm_fallback" type="checkbox"> I have reviewed the mutual-nearest proximity pairings in the preview and confirmed they match the intended Sensei/door pairs.</label>
+      <div id="mr_progress" style="display:none;margin:6px 0;padding:7px;background:#111820;border:1px solid #344;border-radius:5px"><div style="display:flex;gap:8px;align-items:center"><progress id="mr_progress_bar" max="100" value="0" style="flex:1;height:12px"></progress><button id="mr_cancel_scan">Cancel scan</button></div><div id="mr_progress_label" style="color:#9ab;font-size:11px;margin-top:4px" aria-live="polite">Preparing scan</div></div>
       <div id="mr_status" style="white-space:pre-wrap;color:#fc6;margin:7px 0">Load 10.vol, 20.vol, 30.vol, 40.vol and 50.vol, then scan for MissionSelectDoor objects.</div>
       <div id="mr_preview" style="overflow:auto"></div>
       <details id="mr_exclusions" style="margin-top:12px"><summary style="cursor:pointer;color:#9ab">Excluded doors and scan notes</summary><div id="mr_exclusion_list" style="white-space:pre-wrap;color:#9aa;margin-top:6px"></div></details>
       <div style="margin-top:12px;color:#899;font-size:11px;line-height:1.45">Objective transfer copies R3/R4/R6/R7 from the donor door slot's paired Sensei_MissionSelect. The source slot's belt locks R5/R8 are not changed. For high-score objectives, the five-language R9 label is refreshed too. New destinations are guaranteed to differ from each source door's current destination. Changes are project edits only; save the project and use Build patched .vol to apply them to game archives.</div>
       <hr style="border:0;border-top:1px solid #344;margin:22px 0 16px">
       <h2 style="margin:0 0 6px">Enemy randomizer</h2>
-      <p style="color:#9aa;margin:4px 0 10px">Uses the 11 enemy classes instantiated in <b>70-09.LCS</b> and <b>70-10.LCS</b> as donors. Those two arena levels are read-only and never randomized. Every other currently loaded LCS level is scanned. Mine_LayerRax_Patrol, CopterRanx, Ranx/Rax Captains and Kappa Captains are protected. The spawner flag follows its class-specific register: R0 for normal enemies, R3 for Rocket_Rax. The one-register <b>StrikeForceBallRanx</b>, <b>GuardDog</b> and <b>SpikeyBagaman</b> donors can replace longer-register enemies; their R0 spawner flag is explicitly preserved and unused source-only trailing registers are discarded. Other replacements must have at least as many init registers as the original enemy. In <b>10-01.LCS</b>, only Ranx linked from the EnemyGenerator are randomized; Ranx spawned by breakable platforms are excluded. Position, rotation, waypoint pointer and trigger-zone shape are retained. When a replacement is <b>RanxBlocker</b>, its R3 belt selector is assigned a seeded value from 0–4 after the class swap. Instances with level-instance link registers are left untouched.</p>
+      <p style="color:#9aa;margin:4px 0 10px">Uses the 11 enemy classes instantiated in <b>70-09.LCS</b> and <b>70-10.LCS</b> as donors. Those two arena levels are read-only and never randomized. Every other currently loaded LCS level is scanned. Mine_LayerRax_Patrol, CopterRanx, Ranx/Rax Captains and Kappa Captains are protected. The spawner flag follows its class-specific register: R0 for normal enemies, R3 for Rocket_Rax. The one-register <b>StrikeForceBallRanx</b>, <b>GuardDog</b> and <b>SpikeyBagaman</b> donors can replace longer-register enemies; their R0 spawner flag is explicitly preserved and unused source-only trailing registers are discarded. Other replacements must have at least as many init registers as the original enemy. In <b>10-01.LCS</b>, only Ranx linked from the EnemyGenerator are randomized; Ranx spawned by breakable platforms are excluded. Position, rotation, waypoint pointer and trigger-zone shape are retained. When a replacement is <b>RanxBlocker</b>, its R3 model-variant offset is assigned a seeded value from 0–2 after the class swap. The donor script adds R3 to <code>Save_GetVar(23)</code> before clamping to one of five model variants; R3 is not a direct colour number. Instances with level-instance link registers are left untouched.</p>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0">
         <button id="er_scan">Scan enemies</button>
         <label>Seed <input id="er_seed" type="text" maxlength="80" placeholder="optional seed" style="width:150px;background:#101419;color:#ddd;border:1px solid #444"></label>
@@ -1026,19 +1111,33 @@ export function installMissionRandomizer({ Viewer, EC, getProject, getWad, summa
         <button id="er_apply" disabled>Apply to project</button>
         <button id="er_undo" disabled>Undo last apply</button>
       </div>
+      <div id="er_progress" style="display:none;margin:6px 0;padding:7px;background:#111820;border:1px solid #344;border-radius:5px"><div style="display:flex;gap:8px;align-items:center"><progress id="er_progress_bar" max="100" value="0" style="flex:1;height:12px"></progress><button id="er_cancel_scan">Cancel scan</button></div><div id="er_progress_label" style="color:#9ab;font-size:11px;margin-top:4px" aria-live="polite">Preparing scan</div></div>
       <div id="er_status" style="white-space:pre-wrap;color:#fc6;margin:7px 0">Load the game volumes including 70.vol (the two arena donor levels), then scan. All currently loaded non-arena LCS levels are considered.</div>
       <div id="er_preview" style="overflow:auto"></div>
       <details id="er_exclusions" style="margin-top:12px"><summary style="cursor:pointer;color:#9ab">Protected enemies, skipped instances and scan notes</summary><div id="er_exclusion_list" style="white-space:pre-wrap;color:#9aa;margin-top:6px"></div></details>
-      <div style="margin-top:12px;color:#899;font-size:11px;line-height:1.45">The class swap preserves all shared register values except the explicit class-specific mappings: Rocket_Rax receives the effective spawn flag in R3 (and maps its own R3 spawn flag back to R0 when changed to a normal enemy); RanxBlocker R3 is set to a seeded belt value from 0–4 after the class swap. Other registers, position/rotation, waypoint data and trigger shape remain unchanged. New register slots required by a larger replacement class start at zero. Cross-level class scripts and their dependencies are imported through the editor's class-import system. Load 70.avl and the matching .avl for each target volume when sound dependencies are required; a missing audio archive stops and rolls back the whole batch. Project edits remain reversible until saved.</div>
+      <div style="margin-top:12px;color:#899;font-size:11px;line-height:1.45">The class swap preserves all shared register values except the explicit class-specific mappings: Rocket_Rax receives the effective spawn flag in R3 (and maps its own R3 spawn flag back to R0 when changed to a normal enemy); RanxBlocker R3 is set to a seeded model-variant offset from 0–2 after the class swap. The script combines it with Save_GetVar(23) and clamps the selection to variants 1–5. Other registers, position/rotation, waypoint data and trigger shape remain unchanged. New register slots required by a larger replacement class start at zero. Cross-level class scripts and their dependencies are imported through the editor's class-import system. Load 70.avl and the matching .avl for each target volume when sound dependencies are required; a missing audio archive stops and rolls back the whole batch. Project edits remain reversible until saved.</div>
     </div>`;
 
   let scanResult = null, assignments = null;
   let enemyScanResult = null, enemyAssignments = null;
+  let missionScanTask = null, enemyScanTask = null;
   const enemyUndoStack = [];
   let pairingReviewAccepted = false;
   const undoStack = [];
   const status = message => { const node = Viewer.$('mr_status'); if (node) node.textContent = message; };
   const enemyStatus = message => { const node = Viewer.$('er_status'); if (node) node.textContent = message; };
+  const updateProgress = (prefix, progress) => {
+    const safe = prefix === 'er' ? 'er' : 'mr';
+    const wrap = Viewer.$(safe + '_progress'), bar = Viewer.$(safe + '_progress_bar'), label = Viewer.$(safe + '_progress_label');
+    if (!wrap || !bar || !label) return;
+    wrap.style.display = 'block';
+    const total = Math.max(1, Number(progress.total) || 1), current = Math.max(0, Number(progress.current) || 0);
+    bar.value = Math.max(0, Math.min(100, Math.round(current / total * 100)));
+    label.textContent = (progress.stage || 'Working') + ' · ' + current + ' / ' + total + (progress.label ? ' · ' + progress.label : '');
+  };
+  const hideProgress = prefix => { const node = Viewer.$(prefix + '_progress'); if (node) node.style.display = 'none'; };
+  function cancelMissionScan() { if (!missionScanTask) return false; const task = missionScanTask; missionScanTask = null; task.cancel(); hideProgress('mr'); Viewer.$('mr_scan').disabled = false; status('Mission scan cancelled. No project changes were made.'); return true; }
+  function cancelEnemyScan() { if (!enemyScanTask) return false; const task = enemyScanTask; enemyScanTask = null; task.cancel(); hideProgress('er'); Viewer.$('er_scan').disabled = false; enemyStatus('Enemy scan cancelled. No project changes were made.'); return true; }
   const renderEnemyExcluded = () => {
     const node = Viewer.$('er_exclusion_list');
     if (!node) return;
@@ -1067,10 +1166,10 @@ export function installMissionRandomizer({ Viewer, EC, getProject, getWad, summa
       const sourceSpawnFlag = Number.isInteger(source.spawnFlag) ? source.spawnFlag : (source.registers || [])[sourceSpawnRegister];
       let special = 'R' + sourceSpawnRegister + '=' + sourceSpawnFlag + ' spawn';
       if (sourceSpawnRegister !== enemySpawnRegister(donor.name) || donor.name === 'Rocket_Rax') special += ' → R' + enemySpawnRegister(donor.name);
-      if (donor.name === 'RanxBlocker') special += ' · R3 belt=' + postSwapRegs['3'];
+      if (donor.name === 'RanxBlocker') special += ' · R3 offset=' + postSwapRegs['3'];
       return `<tr><td>${escapeHtml(source.level)} <span style="color:#899">#${source.index}</span></td><td>${escapeHtml(source.name)}</td><td style="color:#8fd">${escapeHtml(donor.name)}</td><td>${escapeHtml(special)}</td><td>${source.ninit} → ${donor.ninit} registers</td><td>trigger/path kept</td></tr>`;
     }).join('');
-    node.innerHTML = `<div style="margin:5px 0 10px;color:#9ab;font-size:12px">${enemyAssignments.length} enemy instance(s) assigned across ${new Set(enemyAssignments.map(x => x.source.wad)).size} level(s). Each replacement differs from the original type; donor register count is never smaller than the target's. Rocket_Rax spawn flags map through R3; RanxBlocker receives a post-swap R3 belt level.</div><table style="border-collapse:collapse;width:min(700px,100%);font-size:12px"><thead><tr style="color:#9ab;text-align:left"><th style="padding:5px;border-bottom:1px solid #445">Original type</th><th style="padding:5px;border-bottom:1px solid #445">Replacement type</th><th style="padding:5px;border-bottom:1px solid #445;text-align:right">Instances</th></tr></thead><tbody>${summaryRows}</tbody></table><details style="margin-top:9px"><summary style="cursor:pointer;color:#9ab">Show all ${enemyAssignments.length} instance replacements</summary><div style="overflow:auto;margin-top:6px"><table style="border-collapse:collapse;width:100%;font-size:12px"><thead><tr style="color:#9ab;text-align:left"><th style="padding:5px;border-bottom:1px solid #445">Level / object</th><th style="padding:5px;border-bottom:1px solid #445">Original</th><th style="padding:5px;border-bottom:1px solid #445">Replacement</th><th style="padding:5px;border-bottom:1px solid #445">Spawn / special registers</th><th style="padding:5px;border-bottom:1px solid #445">Init registers</th><th style="padding:5px;border-bottom:1px solid #445">Trigger / path</th></tr></thead><tbody>${detailRows}</tbody></table></div></details>`;
+    node.innerHTML = `<div style="margin:5px 0 10px;color:#9ab;font-size:12px">${enemyAssignments.length} enemy instance(s) assigned across ${new Set(enemyAssignments.map(x => x.source.wad)).size} level(s). Each replacement differs from the original type; most donors have at least as many init registers as the target, with three documented one-register donors handled by explicit R0 mapping. Rocket_Rax spawn flags map through R3; RanxBlocker receives a post-swap R3 model-variant offset.</div><table style="border-collapse:collapse;width:min(700px,100%);font-size:12px"><thead><tr style="color:#9ab;text-align:left"><th style="padding:5px;border-bottom:1px solid #445">Original type</th><th style="padding:5px;border-bottom:1px solid #445">Replacement type</th><th style="padding:5px;border-bottom:1px solid #445;text-align:right">Instances</th></tr></thead><tbody>${summaryRows}</tbody></table><details style="margin-top:9px"><summary style="cursor:pointer;color:#9ab">Show all ${enemyAssignments.length} instance replacements</summary><div style="overflow:auto;margin-top:6px"><table style="border-collapse:collapse;width:100%;font-size:12px"><thead><tr style="color:#9ab;text-align:left"><th style="padding:5px;border-bottom:1px solid #445">Level / object</th><th style="padding:5px;border-bottom:1px solid #445">Original</th><th style="padding:5px;border-bottom:1px solid #445">Replacement</th><th style="padding:5px;border-bottom:1px solid #445">Spawn / special registers</th><th style="padding:5px;border-bottom:1px solid #445">Init registers</th><th style="padding:5px;border-bottom:1px solid #445">Trigger / path</th></tr></thead><tbody>${detailRows}</tbody></table></div></details>`;
   };
   const renderExcluded = () => {
     const node = Viewer.$('mr_exclusion_list');
@@ -1092,11 +1191,19 @@ export function installMissionRandomizer({ Viewer, EC, getProject, getWad, summa
     node.innerHTML = `<table style="border-collapse:collapse;width:100%;font-size:12px"><thead><tr style="color:#9ab;text-align:left"><th style="padding:5px;border-bottom:1px solid #445">Door slot</th><th style="padding:5px;border-bottom:1px solid #445">Current target</th><th style="padding:5px;border-bottom:1px solid #445">New target</th><th style="padding:5px;border-bottom:1px solid #445">Objective source</th><th style="padding:5px;border-bottom:1px solid #445">Transferred objectives</th><th style="padding:5px;border-bottom:1px solid #445">Belt locks</th><th style="padding:5px;border-bottom:1px solid #445">Pairing</th></tr></thead><tbody>${rows}</tbody></table>`;
   };
 
-  function scan() {
-    scanResult = null; assignments = null;
+  async function scan() {
+    if (missionScanTask) return null;
+    scanResult = null; assignments = null; pairingReviewAccepted = false;
+    Viewer.$('mr_confirm_fallback').checked = false; Viewer.$('mr_fallback_review').style.display = 'none';
     Viewer.$('mr_generate').disabled = true; Viewer.$('mr_apply').disabled = true; Viewer.$('mr_undo').disabled = undoStack.length === 0;
+    Viewer.$('mr_scan').disabled = true;
+    status('Preparing loaded LCS files for a background mission scan…');
+    const task = startRandomizerWorker({ task: 'mission-scan', Viewer, project: getProject(), onProgress: progress => updateProgress('mr', progress),
+      fallback: () => scanMissionRandomizer({ Viewer, EC, getWad, project: getProject(), instanceReader }) });
+    missionScanTask = task;
     try {
-      scanResult = scanMissionRandomizer({ Viewer, EC, getWad, project: getProject(), instanceReader });
+      scanResult = await task.promise;
+      if (missionScanTask !== task) return null;
       const missing = scanResult.missingVolumes.length ? 'Missing required archives: ' + scanResult.missingVolumes.map(number => number + '.vol').join(', ') + '. ' : '';
       const fallbackPairs = scanResult.records.filter(record => record.pairing === 'mutual-nearest proximity').length;
       pairingReviewAccepted = false;
@@ -1110,8 +1217,11 @@ export function installMissionRandomizer({ Viewer, EC, getProject, getWad, summa
       renderExcluded(); renderPreview();
       return scanResult;
     } catch (error) {
-      status('Mission scan failed: ' + (error && error.message || error));
-      console.error(error); return null;
+      if (!error?.cancelled) { status('Mission scan failed: ' + (error && error.message || error)); console.error(error); }
+      return null;
+    } finally {
+      if (missionScanTask === task) missionScanTask = null;
+      hideProgress('mr'); Viewer.$('mr_scan').disabled = false;
     }
   }
 
@@ -1154,11 +1264,18 @@ export function installMissionRandomizer({ Viewer, EC, getProject, getWad, summa
     }
   }
 
-  function scanEnemies() {
+  async function scanEnemies() {
+    if (enemyScanTask) return null;
     enemyScanResult = null; enemyAssignments = null;
+    Viewer.$('er_scan').disabled = true;
     Viewer.$('er_generate').disabled = true; Viewer.$('er_apply').disabled = true; Viewer.$('er_undo').disabled = enemyUndoStack.length === 0;
+    enemyStatus('Preparing loaded LCS files and checking the donor arena data in a background worker…');
+    const task = startRandomizerWorker({ task: 'enemy-scan', Viewer, project: getProject(), onProgress: progress => updateProgress('er', progress),
+      fallback: () => scanEnemyRandomizer({ Viewer, EC, getWad, project: getProject(), instanceReader }) });
+    enemyScanTask = task;
     try {
-      enemyScanResult = scanEnemyRandomizer({ Viewer, EC, getWad, project: getProject(), instanceReader });
+      enemyScanResult = await task.promise;
+      if (enemyScanTask !== task) return null;
       const missing = enemyScanResult.missingDonors.length ? 'Missing combat-arena donor level(s): ' + enemyScanResult.missingDonors.join(', ') + '. ' : '';
       const protectedCount = Object.values(enemyScanResult.protectedCounts).reduce((sum, count) => sum + count, 0);
       const statusText = missing + 'Scanned ' + enemyScanResult.scannedLevels + ' non-arena LCS level(s). Target volumes with eligible enemies: ' + (enemyScanResult.targetVolumes.join(', ') || 'none') + '. Found ' + enemyScanResult.records.length + ' eligible enemy instance(s). Protected enemies seen: ' + protectedCount + '. Donor roster: ' + enemyScanResult.donorPool.length + '/' + ENEMY_DONOR_ROSTER.length + ' classes verified.';
@@ -1171,8 +1288,11 @@ export function installMissionRandomizer({ Viewer, EC, getProject, getWad, summa
       renderEnemyExcluded(); renderEnemyPreview();
       return enemyScanResult;
     } catch (error) {
-      enemyStatus('Enemy scan failed: ' + (error && error.message || error));
-      console.error(error); return null;
+      if (!error?.cancelled) { enemyStatus('Enemy scan failed: ' + (error && error.message || error)); console.error(error); }
+      return null;
+    } finally {
+      if (enemyScanTask === task) enemyScanTask = null;
+      hideProgress('er'); Viewer.$('er_scan').disabled = false;
     }
   }
 
@@ -1187,26 +1307,59 @@ export function installMissionRandomizer({ Viewer, EC, getProject, getWad, summa
       enemyAssignments = createEnemyShuffle(enemyScanResult.records, seed);
       renderEnemyPreview();
       Viewer.$('er_apply').disabled = false;
-      enemyStatus('Generated ' + enemyAssignments.length + ' enemy replacement(s) with seed "' + seed + '". Review the mapping and instance list before applying. Rocket_Rax uses the source spawn flag in R3; RanxBlocker R3 is randomized from 0–4 after the swap. Other registers, transforms, paths and trigger zones remain attached to each original instance.');
+      enemyStatus('Generated ' + enemyAssignments.length + ' enemy replacement(s) with seed "' + seed + '". Review the mapping and instance list before applying. Rocket_Rax uses the source spawn flag in R3; RanxBlocker R3 is assigned a retail-range 0–2 model-variant offset after the swap. Other registers, transforms, paths and trigger zones remain attached to each original instance.');
       return enemyAssignments;
     } catch (error) { enemyStatus('Could not generate enemy replacements: ' + (error && error.message || error)); return null; }
   }
 
-  function applyEnemies() {
-    if (!enemyAssignments || !enemyAssignments.length) return null;
+  let enemyApplyActive = false;
+  async function applyEnemies() {
+    if (!enemyAssignments || !enemyAssignments.length || enemyApplyActive) return null;
+    enemyApplyActive = true;
+    const applyButton = Viewer.$('er_apply');
+    const generateButton = Viewer.$('er_generate');
+    applyButton.disabled = true;
+    generateButton.disabled = true;
+    let applyTask = null;
+    const progress = createRandomizerApplyOverlay({
+      title: 'Applying enemy replacements',
+      description: 'Importing enemy classes and preparing the project update in a background worker. The live project is only changed when the complete transaction is ready.',
+      onCancel: () => applyTask?.cancel()
+    });
+    enemyStatus('Applying enemy replacements in a background worker…');
     try {
-      const batch = applyEnemyShuffle(getProject(), enemyAssignments, { getWad, EC, ensureClass, invalidateClassChecks });
+      applyTask = startRandomizerApplyWorker({
+        task: 'enemy-apply', Viewer, project: getProject(), assignments: enemyAssignments, avlOk, invalidateClassChecks,
+        onProgress: value => progress.update(value),
+        fallback: runtime => applyEnemyShuffleAsync(getProject(), enemyAssignments,
+          { getWad, EC, ensureClass, invalidateClassChecks }, runtime)
+      });
+      const workerResult = await applyTask.promise;
+      const batch = applyTask.commit(workerResult);
       enemyUndoStack.push(batch);
       if (typeof summary === 'function') summary();
       if (typeof Viewer.refresh === 'function') Viewer.refresh();
       Viewer.$('er_generate').disabled = true;
       Viewer.$('er_apply').disabled = true;
       Viewer.$('er_undo').disabled = false;
-      enemyStatus('Applied ' + batch.applied + ' enemy class replacement(s) across ' + batch.levels + ' level(s). Each target keeps its class-specific spawn flag (normal enemies R0; Rocket_Rax R3), other existing registers except the explicit post-swap R3 rules, transform, path and trigger shape. RanxBlocker R3 is set to its seeded 0–4 belt level after the class swap. The 10-01 breakable-platform Ranx are excluded, while EnemyGenerator-linked Ranx remain eligible. The 70-09/70-10 donor arenas were not modified. Save the project, then Build patched .vol to write the edits into archive copies.');
+      enemyStatus('Applied ' + batch.applied + ' enemy class replacement(s) across ' + batch.levels + ' level(s). Each target keeps its class-specific spawn flag (normal enemies R0; Rocket_Rax R3), other existing registers except the explicit post-swap R3 rules, transform, path and trigger shape. RanxBlocker R3 is set to its seeded 0–2 model-variant offset after the class swap. The 10-01 breakable-platform Ranx are excluded, while EnemyGenerator-linked Ranx remain eligible. The 70-09/70-10 donor arenas were not modified. Save the project, then Build patched .vol to write the edits into archive copies.');
       return batch;
     } catch (error) {
-      enemyStatus('Could not apply enemy replacements: ' + (error && error.message || error));
-      console.error(error); return null;
+      if (error?.cancelled) {
+        enemyStatus('Enemy Apply was cancelled. The background transaction was stopped before commit, so the open project is unchanged. The preview is still available to try again.');
+        applyButton.disabled = false;
+        generateButton.disabled = false;
+      } else {
+        enemyStatus('Could not apply enemy replacements: ' + (error && error.message || error));
+        console.error(error);
+        applyButton.disabled = false;
+        generateButton.disabled = false;
+      }
+      return null;
+    } finally {
+      progress.close();
+      applyTask = null;
+      enemyApplyActive = false;
     }
   }
 
@@ -1229,6 +1382,7 @@ export function installMissionRandomizer({ Viewer, EC, getProject, getWad, summa
   }
 
   function reset() {
+    cancelMissionScan(); cancelEnemyScan();
     scanResult = null; assignments = null; pairingReviewAccepted = false; undoStack.length = 0;
     enemyScanResult = null; enemyAssignments = null; enemyUndoStack.length = 0;
     Viewer.$('mr_confirm_fallback').checked = false;
@@ -1263,7 +1417,9 @@ export function installMissionRandomizer({ Viewer, EC, getProject, getWad, summa
   }
 
   Viewer.$('mr_scan').onclick = scan;
+  Viewer.$('mr_cancel_scan').onclick = cancelMissionScan;
   Viewer.$('er_scan').onclick = scanEnemies;
+  Viewer.$('er_cancel_scan').onclick = cancelEnemyScan;
   Viewer.$('er_generate').onclick = generateEnemies;
   Viewer.$('er_apply').onclick = applyEnemies;
   Viewer.$('er_undo').onclick = undoEnemies;
@@ -1282,6 +1438,7 @@ export function installMissionRandomizer({ Viewer, EC, getProject, getWad, summa
   Viewer.$('mr_apply').onclick = apply;
   Viewer.$('mr_undo').onclick = undo;
   if (typeof Viewer.subscribeFilesChanged === 'function') Viewer.subscribeFilesChanged(() => {
+    cancelMissionScan(); cancelEnemyScan();
     scanResult = null; assignments = null; pairingReviewAccepted = false; undoStack.length = 0;
     enemyScanResult = null; enemyAssignments = null; enemyUndoStack.length = 0;
     Viewer.$('mr_confirm_fallback').checked = false;

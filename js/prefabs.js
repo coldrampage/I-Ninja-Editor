@@ -205,7 +205,7 @@ export function installPrefabManager({
   volOf, avlOk, vbase, WS, r3, sndPlan, summary,
   getGround, getEntityRecord, ensureSourceArchives = async () => {}, updateEntity
 }) {
-  let SP = {}, PFI = {}, SCx = {}, PFR = {}, LKC = {}, pfFor = null;
+  let SP = {}, PFI = {}, SCx = {}, PFR = {}, LKC = {}, TCR = new Map(), TCI = new Map(), CNU = new Map(), LFC = new Map(), RRC = new Map(), pfFor = null;
   let lastPlacementWarnings = [];
   const lvOf = w => w.replace(/\.LCS$/i, '');
   const cloneTrigger = t => t && ({ ty: t.ty, box: t.box.slice(), poly: t.poly ? t.poly.slice() : null });
@@ -260,12 +260,31 @@ export function installPrefabManager({
   // when the destination project is saved. Cache full-volume hashes because
   // several objects/classes commonly come from the same archive.
   const volumeFingerprintCache = new Map();
+  function fingerprintLcs(w) {
+    const key = String(w || '').toLowerCase();
+    const parsed = getWad(w);
+    if (!parsed || !parsed.A || !parsed.B || !EC || typeof EC.fnv !== 'function') return null;
+    const cached = LFC.get(key);
+    if (cached && cached.A === parsed.A && cached.B === parsed.B) return cached.value;
+    const value = { A: EC.fnv(parsed.A), B: EC.fnv(parsed.B) };
+    LFC.set(key, { A: parsed.A, B: parsed.B, value });
+    return value;
+  }
   function fingerprintVolume(file) {
     if (!file || !file.buf || !EC || typeof EC.fnv !== 'function') return null;
-    const cached = volumeFingerprintCache.get(file.vol || file.name);
+    const key = file.vol || file.name;
+    const supplied = file.volumeFingerprint;
+    if (supplied && Number.isFinite(Number(supplied.bytes)) && typeof supplied.hash === 'string') {
+      const value = { bytes: Number(supplied.bytes), hash: String(supplied.hash) };
+      const cached = volumeFingerprintCache.get(key);
+      if (cached && cached.supplied && cached.value.bytes === value.bytes && cached.value.hash === value.hash) return cached.value;
+      volumeFingerprintCache.set(key, { supplied: true, value });
+      return value;
+    }
+    const cached = volumeFingerprintCache.get(key);
     if (cached && cached.buf === file.buf) return cached.value;
     const value = { bytes: file.buf.byteLength, hash: EC.fnv(new Uint8Array(file.buf)) };
-    volumeFingerprintCache.set(file.vol || file.name, { buf: file.buf, value });
+    volumeFingerprintCache.set(key, { buf: file.buf, value });
     return value;
   }
   function dependencyTables() {
@@ -279,7 +298,7 @@ export function installPrefabManager({
     const dependencies = dependencyTables(), key = String(w || ''), file = Viewer.files.find(f => String(f.name).toLowerCase() === key.toLowerCase());
     const source = spLoad(key), volume = file && file.vol || (key.match(/^(\d+)-/) ? key.match(/^(\d+)-/)[1] + '.vol' : null);
     const prior = dependencies.sources[key] || {};
-    const lcsFingerprint = source && typeof EC?.fnv === 'function' ? { A: EC.fnv(source.A), B: EC.fnv(source.B) } : null;
+    const lcsFingerprint = source ? fingerprintLcs(key) : null;
     const volumeFingerprint = fingerprintVolume(file);
     if (prior.lcsFingerprint && lcsFingerprint && (prior.lcsFingerprint.A !== lcsFingerprint.A || prior.lcsFingerprint.B !== lcsFingerprint.B)) {
       throw 'source level ' + key + ' differs from the source data already recorded in this project';
@@ -317,7 +336,7 @@ export function installPrefabManager({
   function rememberTargetDependency(w, use, avlRequired = false) {
     const dependencies = dependencyTables(), key = String(w || ''), file = Viewer.files.find(f => String(f.name).toLowerCase() === key.toLowerCase());
     const target = getWad(key), prior = dependencies.targets[key] || {};
-    const fingerprint = target && typeof EC?.fnv === 'function' ? { A: EC.fnv(target.A), B: EC.fnv(target.B) } : null;
+    const fingerprint = target ? fingerprintLcs(key) : null;
     const volumeFingerprint = fingerprintVolume(file);
     if (prior.fingerprint && fingerprint && (prior.fingerprint.A !== fingerprint.A || prior.fingerprint.B !== fingerprint.B)) {
       throw 'destination level ' + key + ' differs from the base data already recorded in this project';
@@ -388,14 +407,27 @@ export function installPrefabManager({
   function tryClass(tw, w, name) {
     const k = tw + '|' + w + '|' + name;
     if (PFR[k]) return PFR[k];
-    const tg = getWad(tw), tc = new Map(siWad(tg.A, tg.B).classes.map(c => [c.name, c.off]));
+    const tg = getWad(tw);
+    // Class reports and the target class index depend only on the unchanged
+    // retail LCS bytes. Rebuilding the full report table for every donor class
+    // made a many-enemy Apply repeat the same expensive analysis dozens of
+    // times per target level. Keep one immutable analysis per target LCS.
+    let targetInfo = TCI.get(tw);
+    if (!targetInfo) {
+      const parsed = siWad(tg.A, tg.B);
+      targetInfo = { parsed, classes: new Map(parsed.classes.map(c => [c.name, c.off])) };
+      TCI.set(tw, targetInfo);
+    }
+    const tc = targetInfo.classes;
     try {
       const SS = srcCtx(w);
       SS.wadName = w;
       const sourceReports = SS.rep || (SS.rep = EC.classReports(SS.A, SS.B));
-      const targetReports = EC.classReports(tg.A, tg.B);
-      const variants = sourceClassVariants(sourceReports, targetReports, name, w, new Set(tc.keys()), siWad(SS.A, SS.B));
-      const nameUses = classNameUseIndex(SS);
+      let targetReports = TCR.get(tw);
+      if (!targetReports) { targetReports = EC.classReports(tg.A, tg.B); TCR.set(tw, targetReports); }
+      const variants = sourceClassVariants(sourceReports, targetReports, name, w, new Set(tc.keys()), SS.w || siWad(SS.A, SS.B));
+      let nameUses = CNU.get(w);
+      if (!nameUses) { nameUses = classNameUseIndex(SS); CNU.set(w, nameUses); }
       for (const variant of variants) {
         const owners = nameUses[variant.name] || [];
         if (owners.length) throw 'cannot import a private ' + variant.name + ' variant: source scripts use the literal class name in ' + owners.join(', ') + ', and those references would not recognise the renamed class';
@@ -409,8 +441,14 @@ export function installPrefabManager({
       if (!tc.has(name) || (rootVariant && !rootVariant.alreadyImported)) names.push(name);
       for (const v of variants) if (!v.alreadyImported && !names.includes(v.name)) names.push(v.name);
       if (!names.length) return PFR[k] = { ok: true, classes: [], variants: variants.map(({name, alias}) => ({name, alias})), bytes: 0 };
+      const resolverKey = String(tw).toLowerCase() + '|' + String(w).toLowerCase();
+      let resourceResolver = RRC.get(resolverKey);
+      if (!resourceResolver) {
+        resourceResolver = EC.resResolver(SS, srcCtx(tw)).hook;
+        RRC.set(resolverKey, resourceResolver);
+      }
       const r = EC.transplantClasses(tg.A, tg.B, SS, names, {
-        res: EC.resResolver(SS, srcCtx(tw)).hook,
+        res: resourceResolver,
         cls: classHook, addRes: true, snd: sndPlan(tw)
       }, { allowDup: variants.length > 0, aliases });
       return PFR[k] = { ok: true, classes: r.classes, variants: variants.map(({name, alias}) => ({name, alias})), bytes: r.A.length - tg.A.length };
@@ -1414,7 +1452,7 @@ export function installPrefabManager({
   }
 
   function resetCaches() {
-    SP = {}; PFI = {}; SCx = {}; PFR = {}; LKC = {}; pfFor = null;
+    SP = {}; PFI = {}; SCx = {}; PFR = {}; LKC = {}; TCR = new Map(); TCI = new Map(); CNU = new Map(); LFC = new Map(); RRC = new Map(); volumeFingerprintCache.clear(); pfFor = null;
   }
   function invalidateChecks() { PFR = {}; }
 

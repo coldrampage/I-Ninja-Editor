@@ -3,10 +3,10 @@
 import {
   parseVol, readWad, r2, siWad, instances, fixups
 } from './vol-core.js?v=step216-bundle-textures-1024';
-import { EC } from './editor-core.js?v=step249-enemy-register-resize';
+import { EC } from './editor-core.js?v=step260-ranxblocker-model-r3';
 import { IA } from './strat-assembler.js?v=step231-duplicate-class-null-fix';
-import { Viewer, setTriggerOverlayRender, setPathOverlayRender } from './viewer.js?v=step247-mission-randomizer';
-import { installModelEditor } from './models-panel.js?v=step247-mission-randomizer';
+import { Viewer, setTriggerOverlayRender, setPathOverlayRender } from './viewer.js?v=step260-ranxblocker-model-r3';
+import { installModelEditor } from './models-panel.js?v=step260-ranxblocker-model-r3';
 import { installLevelModelPanel } from './level-models.js?v=step242-standalone-project-editability';
 import { installScriptEditor } from './script-editor.js?v=step227-script-sound-import';
 import { installTexturePanel } from './textures-panel.js?v=step216-bundle-textures-1024';
@@ -15,10 +15,10 @@ import { installTintUi } from './class-tint.js';
 import { installPlayableCharacterPanel, discoverPlayableCharacterTargets, patchPlayableCharacterWad, DEFAULT_PLAYABLE_CHARACTER, NATIVE_NPC_PROFILES } from './playable-character.js?v=step242-standalone-project-editability';
 import { installProjectManager } from './project-manager.js?v=step250-class-import-retention';
 import { verifyPatchBaseArchives, MAX_PATCH_FILE_BYTES } from './patch-format.js?v=step240-distributable-patch-import';
-import { installEntityEditor } from './entity-editor.js?v=step247-mission-randomizer';
-import { installMissionRandomizer } from './mission-randomizer.js?v=step253-setnextarea-hunt-preserve';
-import { installReplayObjectiveRandomizer } from './replay-objective-randomizer.js?v=step257-totem-redcoin-r2-flag';
-import { installPrefabManager } from './prefabs.js?v=step257-totem-redcoin-r2-flag';
+import { installEntityEditor } from './entity-editor.js?v=step260-ranxblocker-model-r3';
+import { installMissionRandomizer } from './mission-randomizer.js?v=step260-ranxblocker-model-r3';
+import { installReplayObjectiveRandomizer } from './replay-objective-randomizer.js?v=step260-ranxblocker-model-r3';
+import { installPrefabManager } from './prefabs.js?v=step260-ranxblocker-model-r3';
 import { findLoadedSourceWad, missingSourceWads, sourceArchivePrompt } from './source-archive-policy.js?v=step241-prefab-source-archive-fallback';
 
 // Shared viewer state is accessed only through the imported Viewer API. No viewer
