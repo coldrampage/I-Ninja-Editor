@@ -181,7 +181,7 @@ export function startRandomizerApplyWorker({
     };
     if (typeof Worker !== 'function') { runFallback(); return; }
     try {
-      worker = new Worker(new URL('./randomizer-apply-worker.js?v=step263-dragonwolf-private-variant-safety', import.meta.url), { type: 'module' });
+      worker = new Worker(new URL('./randomizer-apply-worker.js?v=step266-guardian-level-shuffle', import.meta.url), { type: 'module' });
     } catch (_) { runFallback(); return; }
     worker.onmessage = event => {
       const message = event.data || {};

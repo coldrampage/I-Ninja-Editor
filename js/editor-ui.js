@@ -16,9 +16,9 @@ import { installPlayableCharacterPanel, discoverPlayableCharacterTargets, patchP
 import { installProjectManager } from './project-manager.js?v=step250-class-import-retention';
 import { verifyPatchBaseArchives, MAX_PATCH_FILE_BYTES } from './patch-format.js?v=step240-distributable-patch-import';
 import { installEntityEditor } from './entity-editor.js?v=step260-ranxblocker-model-r3';
-import { installMissionRandomizer } from './mission-randomizer.js?v=step263-dragonwolf-private-variant-safety';
-import { installReplayObjectiveRandomizer } from './replay-objective-randomizer.js?v=step263-dragonwolf-private-variant-safety';
-import { installPrefabManager } from './prefabs.js?v=step263-dragonwolf-private-variant-safety';
+import { installMissionRandomizer } from './mission-randomizer.js?v=step266-guardian-level-shuffle';
+import { installReplayObjectiveRandomizer } from './replay-objective-randomizer.js?v=step264-kappa-destination-aware-safety';
+import { installPrefabManager } from './prefabs.js?v=step264-kappa-destination-aware-safety';
 import { findLoadedSourceWad, missingSourceWads, sourceArchivePrompt } from './source-archive-policy.js?v=step241-prefab-source-archive-fallback';
 
 // Shared viewer state is accessed only through the imported Viewer API. No viewer

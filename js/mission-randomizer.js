@@ -1,8 +1,8 @@
 import { instances, analyseStrats } from './vol-core.js?v=step216-bundle-textures-1024';
-import { classNameUseIndex } from './prefabs.js?v=step263-dragonwolf-private-variant-safety';
-import { startRandomizerWorker } from './randomizer-worker-client.js?v=step260-ranxblocker-model-r3';
+import { classNameUseIndex } from './prefabs.js?v=step264-kappa-destination-aware-safety';
+import { startRandomizerWorker } from './randomizer-worker-client.js?v=step266-guardian-level-shuffle';
 import { drainRandomizerApplySteps, runRandomizerApplySteps, createRandomizerApplyOverlay } from './randomizer-apply-runtime.js?v=step260-ranxblocker-model-r3';
-import { startRandomizerApplyWorker } from './randomizer-apply-worker-client.js?v=step259-apply-worker-client';
+import { startRandomizerApplyWorker } from './randomizer-apply-worker-client.js?v=step266-guardian-level-shuffle';
 
 const EXPECTED_VOLUMES = [10, 20, 30, 40, 50];
 const OBJECTIVE_REGISTERS = [3, 4, 6, 7];
@@ -230,6 +230,61 @@ function isGuardianEntity(entity) {
   return /^Guardian(?:_|\b|-)/i.test(String(entity && entity.n || ''));
 }
 
+// Only the named Guardian offerkeepers have the two 70-series level/cost
+// pairs. Guardian_FindMePrompt is a separate UI helper and is never edited.
+function isGuardianRandomizerEntity(entity) {
+  return /^Guardian_(?!FindMePrompt(?:_|$))/i.test(String(entity && entity.n || ''));
+}
+
+const GUARDIAN_OFFER_SLOTS = Object.freeze([
+  { key: 'first', label: 'Offer 1', levelRegister: 2, priceRegister: 4 },
+  { key: 'second', label: 'Offer 2', levelRegister: 5, priceRegister: 7 }
+]);
+
+function makeGuardianRecords({ entity, wad, levelId, S, project }) {
+  const inst = S.w.instances[entity.i];
+  if (!inst || !Number.isInteger(inst.init)) return { error: 'Guardian initial registers are unavailable' };
+  const params = entity.params || [];
+  const mod = projectMod(project, wad, entity.i);
+  const offers = [];
+  for (const config of GUARDIAN_OFFER_SLOTS) {
+    const levelSlot = inst.init + 4 * config.levelRegister;
+    const priceSlot = inst.init + 4 * config.priceRegister;
+    const levelParam = params[config.levelRegister], priceParam = params[config.priceRegister];
+    if (!levelParam || !S.w.rel.has(levelSlot)) return { error: 'R' + config.levelRegister + ' is not a linked 70-series level string' };
+    const pointer = S.U(levelSlot);
+    const baseTarget = S.str(pointer) || levelParam.s || null;
+    if (!/^70-\d{2}$/.test(String(baseTarget || ''))) return { error: 'R' + config.levelRegister + ' does not contain a valid 70-series level ID' };
+    const targetOverride = editedText(mod, levelSlot);
+    const target = targetOverride === undefined ? String(baseTarget) : String(targetOverride);
+    if (!/^70-\d{2}$/.test(target)) return { error: 'R' + config.levelRegister + ' project override is not a valid 70-series level ID' };
+    if (!priceParam || S.w.rel.has(priceSlot)) return { error: 'R' + config.priceRegister + ' is pointer-backed rather than a coin price' };
+    const basePrice = Number(priceParam.v);
+    if (!Number.isSafeInteger(basePrice) || basePrice <= 0) return { error: 'R' + config.priceRegister + ' does not contain a positive integer coin price' };
+    const priceOverride = mod && mod.regs ? mod.regs[String(config.priceRegister)] : undefined;
+    const price = priceOverride === undefined ? basePrice : Number(priceOverride);
+    if (!Number.isSafeInteger(price) || price <= 0) return { error: 'R' + config.priceRegister + ' project override is not a positive integer coin price' };
+    offers.push({
+      key: wad + '#' + entity.i + ':' + config.key,
+      level: levelId,
+      wad,
+      guardianName: String(entity.n),
+      guardianIndex: entity.i,
+      guardianInit: inst.init,
+      offer: config.key,
+      offerLabel: config.label,
+      levelRegister: config.levelRegister,
+      levelSlot,
+      target,
+      baseTarget: String(baseTarget),
+      priceRegister: config.priceRegister,
+      price,
+      basePrice
+    });
+  }
+  return { offers };
+}
+
 function isGuardianLevel(entities) {
   return (entities || []).some(isGuardianEntity);
 }
@@ -301,6 +356,39 @@ export function scanMissionRandomizer({ Viewer, EC, getWad, project = {}, instan
       level: level.id, entity: entity.i, name: String(entity.n || 'Guardian')
     }))
   );
+  // Guardian offers are deliberately collected into a second, independent
+  // pool. Their 70-series destinations have red coins and no replay Sensei
+  // objectives, so they never enter the MissionSelectDoor/Sensei pool below.
+  const guardianRecords = [], guardianIssues = [];
+  for (const level of levels.values()) {
+    for (const entity of level.entities.filter(isGuardianRandomizerEntity)) {
+      const parsed = makeGuardianRecords({ entity, wad: level.wad, levelId: level.id, S: level.S, project });
+      if (parsed.error) {
+        guardianIssues.push(level.id + ' #' + entity.i + ' ' + entity.n + ': ' + parsed.error);
+        continue;
+      }
+      guardianRecords.push(...parsed.offers);
+    }
+  }
+  const guardianTargetSet = new Set();
+  for (const offer of guardianRecords) {
+    if (guardianTargetSet.has(offer.target)) guardianIssues.push(offer.level + ' ' + offer.guardianName + ' ' + offer.offerLabel + ': duplicate Guardian destination ' + offer.target);
+    guardianTargetSet.add(offer.target);
+    const targetFile = loadedLcsById.get(offer.target);
+    if (!targetFile) guardianIssues.push(offer.level + ' ' + offer.guardianName + ' ' + offer.offerLabel + ': ' + offer.target + ' is not loaded; load 70.vol and scan again');
+    else if (!/(?:^|[\\/])70\.vol$/i.test(String(targetFile.vol || ''))) {
+      guardianIssues.push(offer.level + ' ' + offer.guardianName + ' ' + offer.offerLabel + ': ' + offer.target + ' is not sourced from 70.vol');
+    }
+  }
+  guardianRecords.sort((a, b) => a.wad.localeCompare(b.wad, undefined, { numeric: true })
+    || a.level.localeCompare(b.level, undefined, { numeric: true })
+    || a.guardianName.localeCompare(b.guardianName)
+    || a.levelRegister - b.levelRegister);
+  const guardianOfferkeepers = new Set(guardianRecords.map(record => record.wad + '#' + record.guardianIndex));
+  if (guardianRecords.length < 8 || guardianOfferkeepers.size < 4) {
+    guardianIssues.push('Expected all four retail Guardian offerkeepers (eight offer slots); found ' + guardianOfferkeepers.size + ' Guardian actor(s) and ' + guardianRecords.length + ' valid offer slot(s)');
+  }
+  const guardianReady = guardianRecords.length >= 8 && guardianOfferkeepers.size >= 4 && guardianIssues.length === 0;
   const targetGuardianCache = new Map(), unverifiedDestinations = new Set();
   const records = [], excluded = [];
   let doorCount = 0, senseiCount = 0;
@@ -333,6 +421,10 @@ export function scanMissionRandomizer({ Viewer, EC, getWad, project = {}, instan
       try {
         const door = makeDoorRecord({ entity: pair.door, wad: level.wad, levelId: level.id, S: level.S, project });
         if (door.error) throw new Error(door.error);
+        // No 70-series arena/Guardian level is a replay-objective destination.
+        // Keep the entire 70-xx family out of the standard MissionSelectDoor
+        // pool, not just the eight IDs currently offered by Guardians.
+        if (/^70-\d{2}$/i.test(String(door.target || ''))) throw new Error('destination ' + door.target + ' is a 70-series level reserved for the separate Guardian/arena flow and is never part of the standard replay-objective pool');
         // The randomization pool comes only from MissionSelectDoor slots in
         // 10–50.vol. For Guardian safety, inspect only each referenced R0
         // destination WAD on demand; do not turn the full archive LCS listing
@@ -384,7 +476,8 @@ export function scanMissionRandomizer({ Viewer, EC, getWad, project = {}, instan
     volumeNames: [...foundVolumes].sort((a, b) => a - b).map(number => number + '.vol'),
     levelCount: levels.size, doorCount, senseiCount,
     ready: missingVolumes.length === 0 && records.length >= 2 && unverifiedDestinations.size === 0,
-    guardianLevels: [...guardianLevels].sort(), guardianObjects
+    guardianLevels: [...guardianLevels].sort(), guardianObjects,
+    guardianRecords, guardianIssues, guardianReady
   };
 }
 
@@ -454,6 +547,63 @@ export function createMissionShuffle(records, seed = '') {
   });
 }
 
+
+// Guardian offers are shuffled separately from the standard replay-door pool.
+// Donors must come from another Guardian actor, every original offer is used
+// exactly once, and the receiving offer keeps its own price tier with a seeded
+// +/-20% variation.
+export function createGuardianShuffle(records, seed = '') {
+  const pool = (records || []).slice();
+  if (pool.length < 4) throw new Error('at least four Guardian offer slots are required');
+  const owners = new Set(pool.map(record => record && record.guardianName));
+  if (owners.size < 2) throw new Error('Guardian offers must come from at least two different Guardian actors');
+  if (pool.some(record => !record || !record.key || !/^70-\d{2}$/.test(String(record.target || ''))
+    || !Number.isSafeInteger(Number(record.price)) || Number(record.price) <= 0)) {
+    throw new Error('Guardian offer data is incomplete or contains an invalid destination/coin price');
+  }
+  if (new Set(pool.map(record => record.key)).size !== pool.length) throw new Error('Guardian offer slots must be unique');
+  if (new Set(pool.map(record => record.target)).size !== pool.length) throw new Error('Guardian destinations must be unique before they can be shuffled');
+
+  const rng = seededRandom('guardian:' + (seed || 'i-ninja-guardian-randomizer-default'));
+  const candidates = pool.map(source => pool.map((donor, index) => index)
+    .filter(index => pool[index].guardianName !== source.guardianName && pool[index].target !== source.target));
+  for (const list of candidates) {
+    for (let i = list.length - 1; i > 0; i--) {
+      const j = Math.floor(rng() * (i + 1));
+      [list[i], list[j]] = [list[j], list[i]];
+    }
+  }
+  const donorToSource = Array(pool.length).fill(-1);
+  const sourceOrder = pool.map((_, index) => ({ index, tie: rng() }))
+    .sort((a, b) => candidates[a.index].length - candidates[b.index].length || a.tie - b.tie)
+    .map(item => item.index);
+  function assign(sourceIndex, visited) {
+    for (const donorIndex of candidates[sourceIndex]) {
+      if (visited.has(donorIndex)) continue;
+      visited.add(donorIndex);
+      if (donorToSource[donorIndex] < 0 || assign(donorToSource[donorIndex], visited)) {
+        donorToSource[donorIndex] = sourceIndex;
+        return true;
+      }
+    }
+    return false;
+  }
+  for (const sourceIndex of sourceOrder) {
+    if (!assign(sourceIndex, new Set())) {
+      throw new Error('no complete Guardian shuffle can move every 70-series level to a different Guardian; check that at least two Guardians have valid offers');
+    }
+  }
+  const sourceToDonor = Array(pool.length).fill(-1);
+  donorToSource.forEach((sourceIndex, donorIndex) => { sourceToDonor[sourceIndex] = donorIndex; });
+  return pool.map((source, index) => {
+    const donor = pool[sourceToDonor[index]];
+    const factor = 0.8 + rng() * 0.4;
+    const basePrice = Number(source.price);
+    const minimumPrice = Math.ceil(basePrice * 0.8), maximumPrice = Math.floor(basePrice * 1.2);
+    const price = Math.max(minimumPrice, Math.min(maximumPrice, Math.round(basePrice * factor)));
+    return { source, donor, target: donor.target, price, variance: price / Number(source.price) - 1 };
+  });
+}
 
 // Enemy randomization is deliberately based on this small, verified donor roster
 // from the two combat-arena levels. Script-sensitive patrol/copter enemies and
@@ -622,11 +772,12 @@ export function scanEnemyRandomizer({ Viewer, EC, getWad, project = {}, instance
         donorLevelCache.set(wadName.toLowerCase(), donorLevel);
       }
       const { S, reports, entities, nameUses } = donorLevel;
-      const literalOwners = (nameUses[name] || []).slice();
-      if (literalOwners.length) {
-        unsafeDonors.push({ name, wad: wadName, owners: literalOwners, reason: 'source scripts use this literal class name; a required private class variant would not satisfy those lookups' });
-        continue;
-      }
+      // A literal lookup of the donor's own class name does not make the donor
+      // globally unusable: when the destination has no colliding class, the
+      // importer can install the donor under its original name and the script
+      // lookup remains valid. Treat the root exactly like any other
+      // script-sensitive dependency and omit this donor only from destinations
+      // where the class is already present and would need a private alias.
       const scriptVariantRisks = enemyDonorScriptVariantRisks(S.w, reports, name, nameUses);
       const instancesForName = entities.filter(entity => entity.n === name);
       if (!instancesForName.length) throw new Error('no instantiated ' + name + ' enemy in ' + wadName);
@@ -811,7 +962,7 @@ export function scanEnemyRandomizer({ Viewer, EC, getWad, project = {}, instance
   onProgress({ stage: 'Enemy scan complete', current: 1, total: 1, label: records.length + ' eligible enemy instances' });
   return {
     records, excluded, errors, missingDonors: [...new Set(missingDonors)], unsafeDonors, targetVariantExclusions, donorPool, donorCounts,
-    protectedCounts, classCounts, scannedLevels,
+    selectedDonorNames: donorRoster.map(donor => donor.name), protectedCounts, classCounts, scannedLevels,
     targetVolumes: [...new Set(records.map(record => record.volume).filter(Boolean))].sort((a, b) => a.localeCompare(b, undefined, { numeric: true })),
     ready: missingDonors.length === 0 && errors.length === 0 && donorPool.length + unsafeDonors.length === donorRoster.length && donorPool.length > 0 && records.length > 0
   };
@@ -883,6 +1034,12 @@ function* applyEnemyShuffleSteps(project, assignments, { getWad, EC, ensureClass
     if (DONOR_ARENA_WADS.has(source.wad.toUpperCase())) throw new Error('the 70-09/70-10 combat arenas are donor-only and cannot be modified');
     if (!ENEMY_DONOR_NAMES.has(donor.name) || PROTECTED_ENEMY_CLASS.test(donor.name)) throw new Error('protected or unsupported replacement enemy: ' + donor.name);
     if (PROTECTED_ENEMY_CLASS.test(source.name)) throw new Error('protected enemy cannot be changed: ' + source.name);
+    // Keep the destination-specific scanner decision authoritative during
+    // Apply as well. A stale or externally modified assignment must not
+    // bypass Kappa/DragonWolf literal-name protections and reach the importer.
+    if (Array.isArray(source.eligibleDonors) && !source.eligibleDonors.some(candidate => candidate && candidate.name === donor.name)) {
+      throw new Error('replacement donor ' + donor.name + ' is not import-safe for destination ' + source.wad + '; scan and generate again');
+    }
     if (donor.name === source.name || !Number.isInteger(source.ninit) || !Number.isInteger(donor.ninit)
       || !donorFitsEnemyRegisters(donor, source.ninit)) {
       throw 'replacement for ' + source.key + ' is not register-compatible';
@@ -1080,6 +1237,20 @@ function assertMissionRecordFresh(project, record) {
   }
 }
 
+function assertGuardianRecordFresh(project, record) {
+  const mod = projectMod(project, record.wad, record.guardianIndex);
+  const currentText = editedText(mod, record.levelSlot);
+  const currentTarget = currentText === undefined ? record.baseTarget : currentText;
+  if (String(currentTarget) !== String(record.target)) {
+    throw `${record.level} ${record.guardianName} ${record.offerLabel} destination changed after the scan; scan again before applying`;
+  }
+  const override = mod && mod.regs ? mod.regs[String(record.priceRegister)] : undefined;
+  const currentPrice = override === undefined ? record.basePrice : Number(override);
+  if (Number(currentPrice) !== Number(record.price)) {
+    throw `${record.level} ${record.guardianName} ${record.offerLabel} coin price changed after the scan; scan again before applying`;
+  }
+}
+
 export function applyMissionShuffle(project, assignments) {
   if (!project || typeof project !== 'object') throw new Error('an open project is required');
   const list = Array.isArray(assignments) ? assignments : [];
@@ -1168,6 +1339,63 @@ export function applyMissionShuffle(project, assignments) {
   };
 }
 
+export function applyGuardianShuffle(project, assignments) {
+  if (!project || typeof project !== 'object') throw new Error('an open project is required');
+  const list = Array.isArray(assignments) ? assignments : [];
+  if (list.length < 4) throw new Error('at least four Guardian offer assignments are required');
+  const sources = new Set(), donors = new Set();
+  for (const assignment of list) {
+    const source = assignment && assignment.source, donor = assignment && assignment.donor;
+    const target = assignment && assignment.target, price = Number(assignment && assignment.price);
+    if (!source || !donor || !donor.key || !donor.guardianName || !source.wad || !Number.isInteger(source.guardianIndex)
+      || !Number.isInteger(source.guardianInit) || !Number.isInteger(source.levelSlot)
+      || !Number.isInteger(source.priceRegister)) throw new Error('a Guardian offer assignment is incomplete');
+    if (sources.has(source.key) || donors.has(donor.key)) throw new Error('Guardian shuffle assignments must use each offer slot exactly once');
+    if (source.key === donor.key || source.guardianName === donor.guardianName) throw new Error('a Guardian offer must receive a 70-series level from a different Guardian');
+    sources.add(source.key); donors.add(donor.key);
+    if (String(target || '') !== String(donor.target || '') || !/^70-\d{2}$/.test(String(target || ''))
+      || String(target) === String(source.target)) throw new Error('each Guardian offer must receive a different valid 70-series level');
+    if (!Number.isSafeInteger(price) || price <= 0) throw new Error('each Guardian offer must have a positive integer coin price');
+    const basePrice = Number(source.price);
+    if (!Number.isSafeInteger(basePrice) || basePrice <= 0 || price < Math.ceil(basePrice * 0.8) || price > Math.floor(basePrice * 1.2)) {
+      throw new Error('Guardian coin price must remain within +/-20% of the receiving offer slot price');
+    }
+  }
+  if (sources.size !== donors.size || [...sources].some(key => !donors.has(key))) {
+    throw new Error('every original Guardian offer must be assigned exactly once');
+  }
+  for (const record of list.map(item => item.source)) assertGuardianRecordFresh(project, record);
+
+  const undo = [], created = { wads: new Set(), mods: new Set() };
+  try {
+    for (const { source, target, price } of list) {
+      const mod = ensureMod(project, source.wad, source.guardianIndex, created);
+      captureField(project, undo, source.wad, source.guardianIndex, 'texts', source.levelSlot);
+      mod.texts = mod.texts || {};
+      mod.texts[String(source.levelSlot)] = {
+        owner: source.guardianInit,
+        slot: source.levelSlot,
+        ownerKind: 'init',
+        value: String(target)
+      };
+      captureField(project, undo, source.wad, source.guardianIndex, 'regs', source.priceRegister);
+      mod.regs = mod.regs || {};
+      mod.regs[String(source.priceRegister)] = price >>> 0;
+    }
+  } catch (error) {
+    restoreMissionShuffle(project, undo, created);
+    throw error;
+  }
+  let reverted = false;
+  return {
+    applied: list.length,
+    undo: () => {
+      if (reverted) return false;
+      restoreMissionShuffle(project, undo, created); reverted = true; return true;
+    }
+  };
+}
+
 function restoreMissionShuffle(project, undo, created) {
   for (let i = undo.length - 1; i >= 0; i--) {
     const entry = undo[i], wadProject = project.wads && project.wads[entry.wad], mod = wadProject && wadProject.mods && wadProject.mods[String(entry.index)];
@@ -1202,7 +1430,7 @@ export function installMissionRandomizer({ Viewer, EC, getProject, getWad, summa
   root.innerHTML = `
     <div style="max-width:1120px;margin:0 auto">
       <h2 style="margin:0 0 6px">Mission randomizer</h2>
-      <p style="color:#9aa;margin:4px 0 10px">Only individual <b>MissionSelectDoor</b> objects in the 10–50.vol archives are considered. BossDoor and HUBtoHUBDoor objects are ignored; Guardian actors are left untouched without excluding other mission slots in the same LCS. Destination LCS files containing Guardian actors remain reserved for separate Guardian randomization. Each door is paired with its nearby Sensei_MissionSelect using the script's radius lookup when available.</p>
+      <p style="color:#9aa;margin:4px 0 10px">Only individual <b>MissionSelectDoor</b> objects in the 10–50.vol archives are considered. BossDoor and HUBtoHUBDoor objects are ignored; Guardian actors are left untouched without excluding other mission slots in the same LCS. All 70-series destinations are excluded from the standard replay-objective pool. Enable the separate Guardian option to shuffle the eight Guardian offers between Yang, Aria, Twikki and Zarola and vary their coin prices by ±20%; 70-series levels keep their existing Red Coins and receive no replay-objective data. Each standard door is paired with its nearby Sensei_MissionSelect using the script's radius lookup when available.</p>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0">
         <button id="mr_scan">Scan MissionSelectDoors</button>
         <label>Seed <input id="mr_seed" type="text" maxlength="80" placeholder="optional seed" style="width:150px;background:#101419;color:#ddd;border:1px solid #444"></label>
@@ -1210,6 +1438,8 @@ export function installMissionRandomizer({ Viewer, EC, getProject, getWad, summa
         <button id="mr_apply" disabled>Apply to project</button>
         <button id="mr_undo" disabled>Undo last apply</button>
       </div>
+      <label style="display:block;color:#cbd5e1;font-size:12px;margin:5px 0" title="Separately shuffles the eight 70-series offers stored by Guardian actors. These levels stay out of the normal MissionSelectDoor/replay-objective pool."><input id="mr_guardian_enabled" type="checkbox" style="accent-color:#69b8a5"> Also shuffle <b>Guardian_</b> offers (70-series levels + coin prices varied by ±20%)</label>
+      <div id="mr_guardian_note" style="color:#9aa;font-size:11px;margin:4px 0">Guardian offers are left untouched unless this option is enabled.</div>
       <label id="mr_fallback_review" style="display:none;color:#fc6;font-size:12px;margin:5px 0"><input id="mr_confirm_fallback" type="checkbox"> I have reviewed the mutual-nearest proximity pairings in the preview and confirmed they match the intended Sensei/door pairs.</label>
       <div id="mr_progress" style="display:none;margin:6px 0;padding:7px;background:#111820;border:1px solid #344;border-radius:5px"><div style="display:flex;gap:8px;align-items:center"><progress id="mr_progress_bar" max="100" value="0" style="flex:1;height:12px"></progress><button id="mr_cancel_scan">Cancel scan</button></div><div id="mr_progress_label" style="color:#9ab;font-size:11px;margin-top:4px" aria-live="polite">Preparing scan</div></div>
       <div id="mr_status" style="white-space:pre-wrap;color:#fc6;margin:7px 0">Load 10.vol, 20.vol, 30.vol, 40.vol and 50.vol, then scan for MissionSelectDoor objects.</div>
@@ -1218,7 +1448,7 @@ export function installMissionRandomizer({ Viewer, EC, getProject, getWad, summa
       <div style="margin-top:12px;color:#899;font-size:11px;line-height:1.45">Objective transfer copies R3/R4/R6/R7 from the donor door slot's paired Sensei_MissionSelect. The source slot's belt locks R5/R8 are not changed. For high-score objectives, the five-language R9 label is refreshed too. New destinations are guaranteed to differ from each source door's current destination. Changes are project edits only; save the project and use Build patched .vol to apply them to game archives.</div>
       <hr style="border:0;border-top:1px solid #344;margin:22px 0 16px">
       <h2 style="margin:0 0 6px">Enemy randomizer</h2>
-      <p style="color:#9aa;margin:4px 0 10px">Uses the 11 enemy classes instantiated in <b>70-09.LCS</b> and <b>70-10.LCS</b> as donors. Those two arena levels are read-only and never randomized. Every other currently loaded LCS level is scanned. Mine_LayerRax_Patrol, CopterRanx, Ranx/Rax Captains and Kappa Captains are protected. The spawner flag follows its class-specific register: R0 for normal enemies, R3 for Rocket_Rax. The one-register <b>StrikeForceBallRanx</b>, <b>GuardDog</b> and <b>SpikeyBagaman</b> donors can replace longer-register enemies; their R0 spawner flag is explicitly preserved and unused source-only trailing registers are discarded. Other replacements must have at least as many init registers as the original enemy. In <b>10-01.LCS</b>, only Ranx linked from the EnemyGenerator are randomized; Ranx spawned by breakable platforms are excluded. Position, rotation, waypoint pointer and trigger-zone shape are retained. When a replacement is <b>RanxBlocker</b>, its R3 model-variant offset is assigned a seeded value from 0–2 after the class swap. The donor script adds R3 to <code>Save_GetVar(23)</code> before clamping to one of five model variants; R3 is not a direct colour number. Instances with level-instance link registers are left untouched.</p>
+      <p style="color:#9aa;margin:4px 0 10px">Uses the 11 enemy classes instantiated in <b>70-09.LCS</b> and <b>70-10.LCS</b> as donors. Those two arena levels are read-only and never randomized. Every other currently loaded LCS level is scanned. Mine_LayerRax_Patrol, CopterRanx, Ranx/Rax Captains and Kappa Captains are protected. Normal Kappa remains a replacement donor only where the destination has no conflicting Kappa/KappaHead class, because KappaHand scripts look up those names literally; it remains a valid target for other donors. The spawner flag follows its class-specific register: R0 for normal enemies, R3 for Rocket_Rax. The one-register <b>StrikeForceBallRanx</b>, <b>GuardDog</b> and <b>SpikeyBagaman</b> donors can replace longer-register enemies; their R0 spawner flag is explicitly preserved and unused source-only trailing registers are discarded. Other replacements must have at least as many init registers as the original enemy. In <b>10-01.LCS</b>, only Ranx linked from the EnemyGenerator are randomized; Ranx spawned by breakable platforms are excluded. Position, rotation, waypoint pointer and trigger-zone shape are retained. When a replacement is <b>RanxBlocker</b>, its R3 model-variant offset is assigned a seeded value from 0–2 after the class swap. The donor script adds R3 to <code>Save_GetVar(23)</code> before clamping to one of five model variants; R3 is not a direct colour number. Instances with level-instance link registers are left untouched.</p>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0">
         <button id="er_scan">Scan enemies</button>
         <label>Seed <input id="er_seed" type="text" maxlength="80" placeholder="optional seed" style="width:150px;background:#101419;color:#ddd;border:1px solid #444"></label>
@@ -1226,6 +1456,18 @@ export function installMissionRandomizer({ Viewer, EC, getProject, getWad, summa
         <button id="er_apply" disabled>Apply to project</button>
         <button id="er_undo" disabled>Undo last apply</button>
       </div>
+      <fieldset id="er_donor_filter" style="margin:8px 0 12px;padding:9px 11px;border:1px solid #344;border-radius:6px;min-width:0">
+        <legend style="padding:0 5px;color:#cbd5e1;font-size:13px;font-weight:600">Replacement enemy types</legend>
+        <div style="display:flex;gap:7px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+          <span style="color:#9aa;font-size:11px;flex:1 1 280px">Checked types can appear as replacements. Unchecked types will not be introduced; existing enemies of those types can still be replaced by checked types.</span>
+          <button type="button" id="er_donors_all" style="font-size:11px;padding:3px 8px">Select all</button>
+          <button type="button" id="er_donors_none" style="font-size:11px;padding:3px 8px">Clear all</button>
+        </div>
+        <div id="er_donor_options" role="group" aria-label="Replacement enemy types" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:6px 12px">
+          ${ENEMY_DONOR_ROSTER.map((enemy, index) => `<label style="display:flex;gap:7px;align-items:center;color:#d5dce5;font-size:12px;min-width:0"><input type="checkbox" data-enemy-donor="${escapeHtml(enemy.name)}" checked style="accent-color:#69b8a5"><span>${escapeHtml(enemy.name)}</span></label>`).join('')}
+        </div>
+        <div id="er_donor_count" style="color:#9aa;font-size:11px;margin-top:7px">${ENEMY_DONOR_ROSTER.length} of ${ENEMY_DONOR_ROSTER.length} replacement types enabled</div>
+      </fieldset>
       <div id="er_progress" style="display:none;margin:6px 0;padding:7px;background:#111820;border:1px solid #344;border-radius:5px"><div style="display:flex;gap:8px;align-items:center"><progress id="er_progress_bar" max="100" value="0" style="flex:1;height:12px"></progress><button id="er_cancel_scan">Cancel scan</button></div><div id="er_progress_label" style="color:#9ab;font-size:11px;margin-top:4px" aria-live="polite">Preparing scan</div></div>
       <div id="er_status" style="white-space:pre-wrap;color:#fc6;margin:7px 0">Load the game volumes including 70.vol (the two arena donor levels), then scan. All currently loaded non-arena LCS levels are considered.</div>
       <div id="er_preview" style="overflow:auto"></div>
@@ -1233,7 +1475,7 @@ export function installMissionRandomizer({ Viewer, EC, getProject, getWad, summa
       <div style="margin-top:12px;color:#899;font-size:11px;line-height:1.45">The class swap preserves all shared register values except the explicit class-specific mappings: Rocket_Rax receives the effective spawn flag in R3 (and maps its own R3 spawn flag back to R0 when changed to a normal enemy); RanxBlocker R3 is set to a seeded model-variant offset from 0–2 after the class swap. The script combines it with Save_GetVar(23) and clamps the selection to variants 1–5. Other registers, position/rotation, waypoint data and trigger shape remain unchanged. New register slots required by a larger replacement class start at zero. Cross-level class scripts and their dependencies are imported through the editor's class-import system. Load 70.avl and the matching .avl for each target volume when sound dependencies are required; a missing audio archive stops and rolls back the whole batch. Project edits remain reversible until saved.</div>
     </div>`;
 
-  let scanResult = null, assignments = null;
+  let scanResult = null, assignments = null, guardianAssignments = null;
   let enemyScanResult = null, enemyAssignments = null;
   let missionScanTask = null, enemyScanTask = null;
   const enemyUndoStack = [];
@@ -1253,6 +1495,28 @@ export function installMissionRandomizer({ Viewer, EC, getProject, getWad, summa
   const hideProgress = prefix => { const node = Viewer.$(prefix + '_progress'); if (node) node.style.display = 'none'; };
   function cancelMissionScan() { if (!missionScanTask) return false; const task = missionScanTask; missionScanTask = null; task.cancel(); hideProgress('mr'); Viewer.$('mr_scan').disabled = false; status('Mission scan cancelled. No project changes were made.'); return true; }
   function cancelEnemyScan() { if (!enemyScanTask) return false; const task = enemyScanTask; enemyScanTask = null; task.cancel(); hideProgress('er'); Viewer.$('er_scan').disabled = false; enemyStatus('Enemy scan cancelled. No project changes were made.'); return true; }
+  const enemyDonorInputs = () => {
+    const node = Viewer.$('er_donor_options');
+    return node && typeof node.querySelectorAll === 'function' ? [...node.querySelectorAll('input[data-enemy-donor]')] : [];
+  };
+  const selectedEnemyDonorRoster = () => {
+    const selected = new Set(enemyDonorInputs().filter(input => input.checked)
+      .map(input => input.getAttribute('data-enemy-donor') || input.dataset && input.dataset.enemyDonor).filter(Boolean));
+    return ENEMY_DONOR_ROSTER.filter(enemy => selected.has(enemy.name));
+  };
+  const updateEnemyDonorCount = () => {
+    const count = selectedEnemyDonorRoster().length;
+    const node = Viewer.$('er_donor_count');
+    if (node) node.textContent = count + ' of ' + ENEMY_DONOR_ROSTER.length + ' replacement types enabled';
+    return count;
+  };
+  function invalidateEnemyDonorSelection() {
+    if (enemyScanTask) cancelEnemyScan();
+    enemyScanResult = null; enemyAssignments = null;
+    Viewer.$('er_generate').disabled = true; Viewer.$('er_apply').disabled = true;
+    updateEnemyDonorCount(); renderEnemyPreview(); renderEnemyExcluded();
+    enemyStatus('Replacement enemy types changed. Scan enemies again to rebuild the eligible pool before generating replacements.');
+  }
   const renderEnemyExcluded = () => {
     const node = Viewer.$('er_exclusion_list');
     if (!node) return;
@@ -1295,21 +1559,52 @@ export function installMissionRandomizer({ Viewer, EC, getProject, getWad, summa
     for (const item of scanResult.excluded || []) lines.push(item.level + ' #' + item.entity + ': ' + item.reason);
     for (const error of scanResult.errors || []) lines.push('scan error: ' + error);
     for (const guardian of scanResult.guardianObjects || []) {
-      lines.push(guardian.level + ' #' + guardian.entity + ': ' + guardian.name + ' — Guardian actor left untouched; other mission slots in this LCS remain eligible');
+      lines.push(guardian.level + ' #' + guardian.entity + ': ' + guardian.name + ' — Guardian actor left untouched by standard door shuffle; other mission slots in this LCS remain eligible');
     }
+    for (const issue of scanResult.guardianIssues || []) lines.push('Guardian shuffle unavailable: ' + issue);
     node.textContent = lines.length ? lines.join('\n') : 'No exclusions or scan errors.';
+  };
+  const guardianShuffleEnabled = () => !!Viewer.$('mr_guardian_enabled')?.checked;
+  const updateMissionGenerateButton = () => {
+    const includeGuardians = guardianShuffleEnabled();
+    const standardReady = !!(scanResult && scanResult.ready);
+    const guardianReady = !!(scanResult && scanResult.guardianReady);
+    const needsReview = standardReady && scanResult.records.some(record => record.pairing === 'mutual-nearest proximity') && !pairingReviewAccepted;
+    Viewer.$('mr_generate').disabled = includeGuardians
+      ? (!guardianReady || needsReview)
+      : (!standardReady || needsReview);
+    const note = Viewer.$('mr_guardian_note');
+    if (note && scanResult) {
+      const count = (scanResult.guardianRecords || []).length;
+      if (!includeGuardians) note.textContent = count
+        ? count + ' Guardian offer slot(s) found. They are separate from the standard level/replay-objective pool and remain untouched unless enabled.'
+        : 'No Guardian offer slots have been scanned yet.';
+      else if (guardianReady) note.textContent = count + ' Guardian offer slot(s) ready. They will be shuffled separately; their own price tiers receive seeded ±20% variation.';
+      else note.textContent = 'Guardian shuffle blocked: ' + (scanResult.guardianIssues || []).join('; ');
+    }
+    return !Viewer.$('mr_generate').disabled;
   };
   const renderPreview = () => {
     const node = Viewer.$('mr_preview');
     if (!node) return;
-    if (!assignments || !assignments.length) { node.innerHTML = ''; return; }
-    const rows = assignments.map(({ source, donor, target }) => `<tr><td>${escapeHtml(source.level)} <span style="color:#899">#${source.door.index}</span></td><td>${escapeHtml(source.door.target)}</td><td style="color:#8fd">${escapeHtml(target)}</td><td>${escapeHtml(donor.level)} <span style="color:#899">#${donor.door.index}</span></td><td>${[3, 4, 6, 7].map(k => 'R' + k + '=' + (donor.sensei.regs[k] >>> 0)).join(' · ')}</td><td>R5/R8 kept</td><td>${escapeHtml(source.pairing)} (${source.pairingDistance.toFixed(1)} units)</td></tr>`).join('');
-    node.innerHTML = `<table style="border-collapse:collapse;width:100%;font-size:12px"><thead><tr style="color:#9ab;text-align:left"><th style="padding:5px;border-bottom:1px solid #445">Door slot</th><th style="padding:5px;border-bottom:1px solid #445">Current target</th><th style="padding:5px;border-bottom:1px solid #445">New target</th><th style="padding:5px;border-bottom:1px solid #445">Objective source</th><th style="padding:5px;border-bottom:1px solid #445">Transferred objectives</th><th style="padding:5px;border-bottom:1px solid #445">Belt locks</th><th style="padding:5px;border-bottom:1px solid #445">Pairing</th></tr></thead><tbody>${rows}</tbody></table>`;
+    const sections = [];
+    if (assignments && assignments.length) {
+      const rows = assignments.map(({ source, donor, target }) => `<tr><td>${escapeHtml(source.level)} <span style="color:#899">#${source.door.index}</span></td><td>${escapeHtml(source.door.target)}</td><td style="color:#8fd">${escapeHtml(target)}</td><td>${escapeHtml(donor.level)} <span style="color:#899">#${donor.door.index}</span></td><td>${[3, 4, 6, 7].map(k => 'R' + k + '=' + (donor.sensei.regs[k] >>> 0)).join(' · ')}</td><td>R5/R8 kept</td><td>${escapeHtml(source.pairing)} (${source.pairingDistance.toFixed(1)} units)</td></tr>`).join('');
+      sections.push(`<h3 style="margin:10px 0 4px;font-size:13px">Standard level doors</h3><table style="border-collapse:collapse;width:100%;font-size:12px"><thead><tr style="color:#9ab;text-align:left"><th style="padding:5px;border-bottom:1px solid #445">Door slot</th><th style="padding:5px;border-bottom:1px solid #445">Current target</th><th style="padding:5px;border-bottom:1px solid #445">New target</th><th style="padding:5px;border-bottom:1px solid #445">Objective source</th><th style="padding:5px;border-bottom:1px solid #445">Transferred objectives</th><th style="padding:5px;border-bottom:1px solid #445">Belt locks</th><th style="padding:5px;border-bottom:1px solid #445">Pairing</th></tr></thead><tbody>${rows}</tbody></table>`);
+    }
+    if (guardianAssignments && guardianAssignments.length) {
+      const rows = guardianAssignments.map(({ source, donor, target, price, variance }) => {
+        const delta = (variance >= 0 ? '+' : '') + (variance * 100).toFixed(1) + '%';
+        return `<tr><td>${escapeHtml(source.guardianName)} <span style="color:#899">${escapeHtml(source.offerLabel)}</span></td><td>${escapeHtml(source.target)}</td><td style="color:#8fd">${escapeHtml(target)}</td><td>${escapeHtml(donor.guardianName)}</td><td>${Number(source.price).toLocaleString('en-GB')}</td><td style="color:#8fd">${Number(price).toLocaleString('en-GB')} <span style="color:#9ab">(${delta})</span></td></tr>`;
+      }).join('');
+      sections.push(`<h3 style="margin:14px 0 4px;font-size:13px">Guardian offers · separate 70-series shuffle</h3><div style="color:#9aa;font-size:11px;margin-bottom:5px">Only the Guardian level-string and coin-price registers change. Offer price tiers stay with their receiving Guardian slot; each price varies by ±20%. No replay objectives are copied and 70-series levels are not added to the standard pool.</div><div style="overflow:auto"><table style="border-collapse:collapse;width:100%;font-size:12px"><thead><tr style="color:#9ab;text-align:left"><th style="padding:5px;border-bottom:1px solid #445">Guardian / offer</th><th style="padding:5px;border-bottom:1px solid #445">Current 70 level</th><th style="padding:5px;border-bottom:1px solid #445">New 70 level</th><th style="padding:5px;border-bottom:1px solid #445">Level from</th><th style="padding:5px;border-bottom:1px solid #445">Base price</th><th style="padding:5px;border-bottom:1px solid #445">New price</th></tr></thead><tbody>${rows}</tbody></table></div>`);
+    }
+    node.innerHTML = sections.join('');
   };
 
   async function scan() {
     if (missionScanTask) return null;
-    scanResult = null; assignments = null; pairingReviewAccepted = false;
+    scanResult = null; assignments = null; guardianAssignments = null; pairingReviewAccepted = false;
     Viewer.$('mr_confirm_fallback').checked = false; Viewer.$('mr_fallback_review').style.display = 'none';
     Viewer.$('mr_generate').disabled = true; Viewer.$('mr_apply').disabled = true; Viewer.$('mr_undo').disabled = undoStack.length === 0;
     Viewer.$('mr_scan').disabled = true;
@@ -1328,8 +1623,9 @@ export function installMissionRandomizer({ Viewer, EC, getProject, getWad, summa
       const message = missing + 'Scanned ' + scanResult.volumeNames.length + ' volume(s), ' + scanResult.levelCount + ' LCS level(s), ' + scanResult.doorCount + ' MissionSelectDoor(s), ' + scanResult.senseiCount + ' Sensei_MissionSelect object(s). ' + scanResult.records.length + ' candidate door/Sensei slot(s) found.';
       const pairingNote = fallbackPairs ? '\n' + fallbackPairs + ' slot(s) were paired by unique mutual-nearest position because the script radius was not available as a literal. Review these rows and acknowledge the checkbox before generating.' : '';
       const guardianNote = scanResult.unverifiedDestinations.length ? '\nSHUFFLE BLOCKED: Guardian status could not be checked because these destination LCS files are not loaded: ' + scanResult.unverifiedDestinations.join(', ') + '. Load the volumes containing these levels and scan again before generating or applying.' : '';
-      status(message + pairingNote + guardianNote + (scanResult.records.length < 2 ? '\nAt least two eligible slots are required to create a shuffle.' : ''));
-      Viewer.$('mr_generate').disabled = !scanResult.ready || (fallbackPairs > 0 && !pairingReviewAccepted);
+      const guardianSummary = '\nSeparate Guardian pool: ' + (scanResult.guardianRecords || []).length + ' offer slot(s) found; ' + (scanResult.guardianReady ? 'all referenced 70-series LCS files are verified in 70.vol.' : 'not ready — ' + (scanResult.guardianIssues || []).join('; '));
+      status(message + pairingNote + guardianNote + guardianSummary + (scanResult.records.length < 2 ? '\nAt least two eligible standard slots are required for the standard shuffle; Guardian-only shuffle remains available when its separate pool is ready.' : ''));
+      updateMissionGenerateButton();
       renderExcluded(); renderPreview();
       return scanResult;
     } catch (error) {
@@ -1342,8 +1638,17 @@ export function installMissionRandomizer({ Viewer, EC, getProject, getWad, summa
   }
 
   function generate() {
-    if (!scanResult || !scanResult.ready) return null;
-    if (scanResult.records.some(record => record.pairing === 'mutual-nearest proximity') && !pairingReviewAccepted) {
+    if (!scanResult) return null;
+    const includeGuardians = guardianShuffleEnabled();
+    if (includeGuardians && !scanResult.guardianReady) {
+      status('Guardian shuffle is enabled but its separate pool is not ready: ' + (scanResult.guardianIssues || []).join('; ') + '. Load the relevant hub volumes and 70.vol, then scan again.');
+      return null;
+    }
+    if (!scanResult.ready && !includeGuardians) {
+      status('The standard MissionSelectDoor pool is not ready. Load all five 10–50.vol archives and resolve the listed scan exclusions.');
+      return null;
+    }
+    if (scanResult.ready && scanResult.records.some(record => record.pairing === 'mutual-nearest proximity') && !pairingReviewAccepted) {
       status('Review the mutual-nearest proximity pairings in the preview and tick the confirmation before generating.');
       return null;
     }
@@ -1353,29 +1658,53 @@ export function installMissionRandomizer({ Viewer, EC, getProject, getWad, summa
         seed = 'random-' + Math.random().toString(36).slice(2, 10) + '-' + Date.now().toString(36);
         Viewer.$('mr_seed').value = seed;
       }
-      assignments = createMissionShuffle(scanResult.records, seed);
+      assignments = scanResult.ready ? createMissionShuffle(scanResult.records, seed) : null;
+      guardianAssignments = includeGuardians ? createGuardianShuffle(scanResult.guardianRecords, seed) : null;
       renderPreview();
-      Viewer.$('mr_apply').disabled = false;
-      status('Generated a ' + assignments.length + '-slot shuffle with seed "' + seed + '". Review the destination and objective source columns before applying.');
-      return assignments;
-    } catch (error) { status('Could not generate shuffle: ' + (error && error.message || error)); return null; }
+      Viewer.$('mr_apply').disabled = !(assignments && assignments.length) && !(guardianAssignments && guardianAssignments.length);
+      const standardCount = assignments ? assignments.length : 0;
+      const guardianCount = guardianAssignments ? guardianAssignments.length : 0;
+      status('Generated ' + standardCount + ' standard door slot(s)' + (includeGuardians ? ' and ' + guardianCount + ' separate Guardian offer(s)' : '') + ' with seed "' + seed + '". Guardian offer price tiers remain with their receiving slots and receive seeded ±20% variation. Review both preview sections before applying.');
+      return { missions: assignments, guardians: guardianAssignments };
+    } catch (error) { assignments = null; guardianAssignments = null; renderPreview(); Viewer.$('mr_apply').disabled = true; status('Could not generate shuffle: ' + (error && error.message || error)); return null; }
   }
 
   function apply() {
-    if (!assignments || !assignments.length) return null;
+    const hasMissions = !!(assignments && assignments.length);
+    const hasGuardians = !!(guardianAssignments && guardianAssignments.length);
+    if (!hasMissions && !hasGuardians) return null;
+    const batches = [];
     try {
-      const batch = applyMissionShuffle(getProject(), assignments);
+      const project = getProject();
+      if (hasMissions) batches.push(applyMissionShuffle(project, assignments));
+      if (hasGuardians) batches.push(applyGuardianShuffle(project, guardianAssignments));
+      const batch = {
+        applied: batches.reduce((sum, item) => sum + item.applied, 0),
+        missionApplied: hasMissions ? assignments.length : 0,
+        guardianApplied: hasGuardians ? guardianAssignments.length : 0,
+        undo: () => {
+          let reverted = true;
+          for (let index = batches.length - 1; index >= 0; index--) reverted = batches[index].undo() && reverted;
+          return reverted;
+        }
+      };
       undoStack.push(batch);
       if (typeof summary === 'function') summary();
       if (typeof Viewer.refresh === 'function') Viewer.refresh();
-      assignments = null;
+      assignments = null; guardianAssignments = null; renderPreview();
       Viewer.$('mr_generate').disabled = true;
       Viewer.$('mr_apply').disabled = true;
       Viewer.$('mr_undo').disabled = false;
-      status('Applied ' + batch.applied + ' mission door(s) and their replay objectives to the open project. R5/R8 belt locks were kept. ' + undoStack.length + ' randomizer batch(es) can be undone. Save the project, then Build patched .vol to write the changes into archive copies.');
+      const details = [];
+      if (batch.missionApplied) details.push(batch.missionApplied + ' standard mission door(s) with replay objectives; R5/R8 belt locks kept');
+      if (batch.guardianApplied) details.push(batch.guardianApplied + ' separate Guardian offer(s) with 70-series destinations shuffled and coin prices varied by ±20%');
+      status('Applied ' + details.join('; ') + ' to the open project. The groups remain separate and can be undone together. ' + undoStack.length + ' randomizer batch(es) can be undone. Save the project, then Build patched .vol to write the changes into archive copies.');
       return batch;
     } catch (error) {
-      status('Could not apply shuffle: ' + (error && error.message || error));
+      for (let index = batches.length - 1; index >= 0; index--) {
+        try { batches[index].undo(); } catch (_) { /* Preserve the original apply failure. */ }
+      }
+      status('Could not apply shuffle: ' + (error && error.message || error) + '. Any earlier part of this combined batch was rolled back.');
       console.error(error); return null;
     }
   }
@@ -1383,11 +1712,17 @@ export function installMissionRandomizer({ Viewer, EC, getProject, getWad, summa
   async function scanEnemies() {
     if (enemyScanTask) return null;
     enemyScanResult = null; enemyAssignments = null;
+    const donorRoster = selectedEnemyDonorRoster();
+    if (!donorRoster.length) {
+      Viewer.$('er_generate').disabled = true; Viewer.$('er_apply').disabled = true;
+      enemyStatus('Select at least one replacement enemy type before scanning.');
+      return null;
+    }
     Viewer.$('er_scan').disabled = true;
     Viewer.$('er_generate').disabled = true; Viewer.$('er_apply').disabled = true; Viewer.$('er_undo').disabled = enemyUndoStack.length === 0;
-    enemyStatus('Preparing loaded LCS files and checking the donor arena data in a background worker…');
-    const task = startRandomizerWorker({ task: 'enemy-scan', Viewer, project: getProject(), onProgress: progress => updateProgress('er', progress),
-      fallback: () => scanEnemyRandomizer({ Viewer, EC, getWad, project: getProject(), instanceReader }) });
+    enemyStatus('Preparing loaded LCS files and checking the selected donor types in a background worker…');
+    const task = startRandomizerWorker({ task: 'enemy-scan', Viewer, project: getProject(), payload: { donorRoster }, onProgress: progress => updateProgress('er', progress),
+      fallback: () => scanEnemyRandomizer({ Viewer, EC, getWad, project: getProject(), instanceReader, donorRoster }) });
     enemyScanTask = task;
     try {
       enemyScanResult = await task.promise;
@@ -1408,7 +1743,8 @@ export function installMissionRandomizer({ Viewer, EC, getProject, getWad, summa
         targetUnsafeGroups.set(exclusion.donor, group);
       }
       const targetUnsafeSummary = [...targetUnsafeGroups].map(([donor, group]) => donor + ' (' + group.variants.join(', ') + ') in ' + group.levels.join(', ')).join('; ');
-      const statusText = missing + 'Scanned ' + enemyScanResult.scannedLevels + ' non-arena LCS level(s). Target volumes with eligible enemies: ' + (enemyScanResult.targetVolumes.join(', ') || 'none') + '. Found ' + enemyScanResult.records.length + ' eligible enemy instance(s). Protected enemies seen: ' + protectedCount + '. Import-safe donors: ' + enemyScanResult.donorPool.length + '/' + ENEMY_DONOR_ROSTER.length + (unsafeCount ? ' (' + unsafeCount + ' globally script-sensitive donor(s) omitted).' : ' verified.') + (targetUnsafeCount ? ' Destination-specific donor exclusions: ' + targetUnsafeSummary + '.' : '');
+      const selectedDonorNames = enemyScanResult.selectedDonorNames || donorRoster.map(donor => donor.name);
+      const statusText = missing + 'Scanned ' + enemyScanResult.scannedLevels + ' non-arena LCS level(s). Target volumes with eligible enemies: ' + (enemyScanResult.targetVolumes.join(', ') || 'none') + '. Found ' + enemyScanResult.records.length + ' eligible enemy instance(s). Protected enemies seen: ' + protectedCount + '. Verified selected replacement types: ' + enemyScanResult.donorPool.length + '/' + selectedDonorNames.length + (unsafeCount ? ' (' + unsafeCount + ' donor(s) omitted during source validation).' : ' verified.') + ' Selected: ' + selectedDonorNames.join(', ') + '.' + (targetUnsafeCount ? ' Destination-specific donor exclusions: ' + targetUnsafeSummary + '.' : '');
       const requiredAvls = [...new Set(['70.vol', ...enemyScanResult.targetVolumes])];
       const missingAvls = requiredAvls.filter(volume => !avlOk(volume)).map(volume => volume.replace(/\.vol$/i, '.avl'));
       const audioNote = missingAvls.length ? '\nFor full sound-dependent class imports, load the paired audio archive(s): ' + missingAvls.join(', ') + '. Missing audio archives cause Apply to stop and roll back the whole batch.' : '';
@@ -1513,7 +1849,7 @@ export function installMissionRandomizer({ Viewer, EC, getProject, getWad, summa
 
   function reset() {
     cancelMissionScan(); cancelEnemyScan();
-    scanResult = null; assignments = null; pairingReviewAccepted = false; undoStack.length = 0;
+    scanResult = null; assignments = null; guardianAssignments = null; pairingReviewAccepted = false; undoStack.length = 0;
     enemyScanResult = null; enemyAssignments = null; enemyUndoStack.length = 0;
     Viewer.$('mr_confirm_fallback').checked = false;
     Viewer.$('mr_fallback_review').style.display = 'none';
@@ -1535,7 +1871,7 @@ export function installMissionRandomizer({ Viewer, EC, getProject, getWad, summa
     const reverted = batch.undo();
     if (typeof summary === 'function') summary();
     if (typeof Viewer.refresh === 'function') Viewer.refresh();
-    scanResult = null; assignments = null; pairingReviewAccepted = false;
+    scanResult = null; assignments = null; guardianAssignments = null; pairingReviewAccepted = false;
     Viewer.$('mr_confirm_fallback').checked = false;
     Viewer.$('mr_fallback_review').style.display = 'none';
     Viewer.$('mr_generate').disabled = true;
@@ -1550,26 +1886,35 @@ export function installMissionRandomizer({ Viewer, EC, getProject, getWad, summa
   Viewer.$('mr_cancel_scan').onclick = cancelMissionScan;
   Viewer.$('er_scan').onclick = scanEnemies;
   Viewer.$('er_cancel_scan').onclick = cancelEnemyScan;
+  for (const input of enemyDonorInputs()) input.onchange = invalidateEnemyDonorSelection;
+  Viewer.$('er_donors_all').onclick = () => { enemyDonorInputs().forEach(input => { input.checked = true; }); invalidateEnemyDonorSelection(); };
+  Viewer.$('er_donors_none').onclick = () => { enemyDonorInputs().forEach(input => { input.checked = false; }); invalidateEnemyDonorSelection(); };
+  updateEnemyDonorCount();
   Viewer.$('er_generate').onclick = generateEnemies;
   Viewer.$('er_apply').onclick = applyEnemies;
   Viewer.$('er_undo').onclick = undoEnemies;
   Viewer.$('mr_confirm_fallback').onchange = () => {
     pairingReviewAccepted = !!Viewer.$('mr_confirm_fallback').checked;
-    if (scanResult && scanResult.ready && !assignments) {
-      const needsReview = scanResult.records.some(record => record.pairing === 'mutual-nearest proximity');
-      Viewer.$('mr_generate').disabled = needsReview && !pairingReviewAccepted;
-    }
     if (!pairingReviewAccepted && assignments && assignments.some(item => item.source.pairing === 'mutual-nearest proximity')) {
-      assignments = null; Viewer.$('mr_apply').disabled = true; Viewer.$('mr_generate').disabled = true; renderPreview();
+      assignments = null; guardianAssignments = null; Viewer.$('mr_apply').disabled = true; renderPreview();
       status('Pairing review was unchecked. Generate a new preview after reviewing the proximity pairings.');
     }
+    updateMissionGenerateButton();
+  };
+  Viewer.$('mr_guardian_enabled').onchange = () => {
+    assignments = null; guardianAssignments = null;
+    Viewer.$('mr_apply').disabled = true; renderPreview();
+    updateMissionGenerateButton();
+    status(Viewer.$('mr_guardian_enabled').checked
+      ? 'Guardian shuffle enabled as a separate pool. Scan results must confirm all Guardian offer slots and their 70.vol destinations before Generate.'
+      : 'Guardian shuffle disabled. The standard MissionSelectDoor pool is unchanged; Guardian offers will be left untouched.');
   };
   Viewer.$('mr_generate').onclick = generate;
   Viewer.$('mr_apply').onclick = apply;
   Viewer.$('mr_undo').onclick = undo;
   if (typeof Viewer.subscribeFilesChanged === 'function') Viewer.subscribeFilesChanged(() => {
     cancelMissionScan(); cancelEnemyScan();
-    scanResult = null; assignments = null; pairingReviewAccepted = false; undoStack.length = 0;
+    scanResult = null; assignments = null; guardianAssignments = null; pairingReviewAccepted = false; undoStack.length = 0;
     enemyScanResult = null; enemyAssignments = null; enemyUndoStack.length = 0;
     Viewer.$('mr_confirm_fallback').checked = false;
     Viewer.$('mr_fallback_review').style.display = 'none';
@@ -1582,7 +1927,8 @@ export function installMissionRandomizer({ Viewer, EC, getProject, getWad, summa
   return {
     scan, generate, apply, undo, reset,
     scanEnemies, generateEnemies, applyEnemies, undoEnemies,
-    get scanResult() { return scanResult; }, get assignments() { return assignments; }, get undoCount() { return undoStack.length; }, get pairingReviewAccepted() { return pairingReviewAccepted; },
-    get enemyScanResult() { return enemyScanResult; }, get enemyAssignments() { return enemyAssignments; }, get enemyUndoCount() { return enemyUndoStack.length; }
+    get scanResult() { return scanResult; }, get assignments() { return assignments; }, get guardianAssignments() { return guardianAssignments; }, get undoCount() { return undoStack.length; }, get pairingReviewAccepted() { return pairingReviewAccepted; },
+    get enemyScanResult() { return enemyScanResult; }, get enemyAssignments() { return enemyAssignments; }, get enemyUndoCount() { return enemyUndoStack.length; },
+    get selectedEnemyDonorNames() { return selectedEnemyDonorRoster().map(enemy => enemy.name); }
   };
 }

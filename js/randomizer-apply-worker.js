@@ -4,9 +4,9 @@
 // by the main thread after this worker reports a complete result.
 import { readWad, instances, fixups, siWad } from './vol-core.js?v=step260-ranxblocker-model-r3';
 import { EC } from './editor-core.js?v=step260-ranxblocker-model-r3';
-import { installPrefabManager } from './prefabs.js?v=step263-dragonwolf-private-variant-safety';
-import { applyEnemyShuffleAsync } from './mission-randomizer.js?v=step263-dragonwolf-private-variant-safety';
-import { applyReplayObjectivePlanAsync } from './replay-objective-randomizer.js?v=step263-dragonwolf-private-variant-safety';
+import { installPrefabManager } from './prefabs.js?v=step264-kappa-destination-aware-safety';
+import { applyEnemyShuffleAsync } from './mission-randomizer.js?v=step266-guardian-level-shuffle';
+import { applyReplayObjectivePlanAsync } from './replay-objective-randomizer.js?v=step264-kappa-destination-aware-safety';
 
 const vbase = value => String(value || '').replace(/\.(?:vol|avl)$/i, '').toLowerCase();
 const clone = value => value == null ? value : structuredClone(value);

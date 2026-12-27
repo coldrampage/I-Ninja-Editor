@@ -3,8 +3,8 @@
 // this worker. The main UI keeps ownership of the original VOL ArrayBuffers.
 import { readWad, instances, analyseStrats } from './vol-core.js?v=step260-ranxblocker-model-r3';
 import { EC } from './editor-core.js?v=step260-ranxblocker-model-r3';
-import { scanMissionRandomizer, scanEnemyRandomizer } from './mission-randomizer.js?v=step263-dragonwolf-private-variant-safety';
-import { scanReplayObjectiveRandomizer } from './replay-objective-randomizer.js?v=step263-dragonwolf-private-variant-safety';
+import { scanMissionRandomizer, scanEnemyRandomizer } from './mission-randomizer.js?v=step266-guardian-level-shuffle';
+import { scanReplayObjectiveRandomizer } from './replay-objective-randomizer.js?v=step264-kappa-destination-aware-safety';
 
 function makeWorkerContext(input, report) {
   const files = (input.files || []).map(file => ({
@@ -96,7 +96,7 @@ export function runRandomizerWorkerTask(input, report = () => {}) {
     case 'mission-scan':
       return scanMissionRandomizer({ ...common, scriptAnalyser: context.scriptAnalyser });
     case 'enemy-scan':
-      return scanEnemyRandomizer(common);
+      return scanEnemyRandomizer({ ...common, donorRoster: Array.isArray(input.donorRoster) ? input.donorRoster : undefined });
     case 'objective-scan': {
       const result = scanReplayObjectiveRandomizer({ ...common, missionRecords: input.missionRecords || [] });
       return replayScanForTransfer(result);
