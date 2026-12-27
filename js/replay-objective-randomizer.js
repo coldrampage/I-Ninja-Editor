@@ -2,19 +2,25 @@
 // Operates on each destination LCS plus its StreamNextArea / SetNextArea closure.
 // Mission types are assigned without duplicates per level; authored target values are reused when available.
 import { instances } from './vol-core.js?v=step216-bundle-textures-1024';
-import { startRandomizerWorker } from './randomizer-worker-client.js?v=step260-ranxblocker-model-r3';
+import { startRandomizerWorker } from './randomizer-worker-client.js?v=step261-forest-red-coin-barrel';
 import { drainRandomizerApplySteps, runRandomizerApplySteps, createRandomizerApplyOverlay } from './randomizer-apply-runtime.js?v=step260-ranxblocker-model-r3';
-import { startRandomizerApplyWorker } from './randomizer-apply-worker-client.js?v=step259-apply-worker-client';
+import { startRandomizerApplyWorker } from './randomizer-apply-worker-client.js?v=step261-forest-red-coin-barrel';
 
 const LEVEL_WAD = /^(\d{2}-\d{2})\.LCS$/i;
 const RED_COIN_OBJECTS = new Set([
   'Pickup_MissionGoal', 'Pickup',
   'BarrelOfPickups', 'BarrelOfPickups2', 'BarrelOfPickupsForest', 'BarrelOfPickupsMoon',
-  'BarrelWithMissionGoalPickup', 'LogTurretTotemPole'
+  'BarrelWithMissionGoalPickup', 'BarrelWithMissionGoalPickupForest', 'LogTurretTotemPole'
 ]);
-const BARREL_OBJECTS = new Set(['BarrelOfPickups', 'BarrelOfPickups2', 'BarrelOfPickupsForest', 'BarrelOfPickupsMoon', 'BarrelWithMissionGoalPickup']);
+const BARREL_OBJECTS = new Set(['BarrelOfPickups', 'BarrelOfPickups2', 'BarrelOfPickupsForest', 'BarrelOfPickupsMoon', 'BarrelWithMissionGoalPickup', 'BarrelWithMissionGoalPickupForest']);
 const NORMAL_BARRELS = ['BarrelOfPickups', 'BarrelOfPickups2', 'BarrelOfPickupsForest', 'BarrelOfPickupsMoon'];
 const MISSION_GOAL_BARREL = 'BarrelWithMissionGoalPickup';
+const FOREST_MISSION_GOAL_BARREL = 'BarrelWithMissionGoalPickupForest';
+const isMissionGoalBarrel = name => name === MISSION_GOAL_BARREL || name === FOREST_MISSION_GOAL_BARREL;
+function missionGoalBarrelForRoot(root) {
+  const rootId = typeof root === 'string' ? root : root?.target;
+  return Number(String(rootId || '').slice(0, 2)) === 30 ? FOREST_MISSION_GOAL_BARREL : MISSION_GOAL_BARREL;
+}
 // Retail inspection of Buzz Off (30-21 to 30-25) confirms R2 is the
 // Red Coin spawn flag: both [0,0,1] and [0,2,1] spawn a coin. R1 is a
 // separate pole setting and must be preserved; R0 selects the pole model.
@@ -289,7 +295,7 @@ function collectCoinCandidates(root, levelIds, levels, project) {
       if (meta.error) {
         const reason = id + ' #' + entity.i + ' ' + entity.n + ': ' + meta.error;
         excluded.push(reason);
-        const likelyRed = entity.n === 'Pickup_MissionGoal' || entity.n === MISSION_GOAL_BARREL
+        const likelyRed = entity.n === 'Pickup_MissionGoal' || isMissionGoalBarrel(entity.n)
           || (entity.n === 'LogTurretTotemPole' && totemState(readRegs(level, entity)?.regs) === 'red');
         if (likelyRed) unsafeExistingRed.push(reason);
         continue;
@@ -304,12 +310,12 @@ function collectCoinCandidates(root, levelIds, levels, project) {
         name: entity.n, originalClass: meta.originalClass, originalRegs: meta.originalRegs,
         originalModRegs: meta.originalModRegs, originalClassAlias: meta.originalClassAlias,
         previousDesiredClass: meta.previousDesiredClass, kind, totemState: state,
-        ninit: meta.raw.cls.ninit, mandatoryRed: meta.originalClass === MISSION_GOAL_BARREL, meta
+        ninit: meta.raw.cls.ninit, mandatoryRed: isMissionGoalBarrel(meta.originalClass), meta
       };
       const liveClass = currentCoinClass(item);
       const liveRegs = effectiveCoinRegs(item);
       if ((kind === 'pickup' && liveClass === 'Pickup_MissionGoal')
-        || (kind === 'barrel' && liveClass === MISSION_GOAL_BARREL)
+        || (kind === 'barrel' && isMissionGoalBarrel(liveClass))
         || (kind === 'totem' && totemState(liveRegs) === 'red')) currentRed++;
       candidates.push(item);
     }
@@ -357,6 +363,16 @@ export function scanReplayObjectiveRandomizer({ Viewer, EC, getWad, project = {}
       if (data) classSources.set(String(entity.n), { wad: level.wad, volume: level.volume, name: String(entity.n), ninit: data.cls.ninit, templateRegs: data.regs.slice() });
     }
   }
+  // Forest volumes define BarrelWithMissionGoalPickupForest in the LCS class
+  // table even though no retail instance uses it. It has no init registers,
+  // so a class-table donor is sufficient for the normal class-import path.
+  for (const level of levels.values()) {
+    for (const cls of level.S?.w?.classes || []) {
+      const name = String(cls?.name || '');
+      if (name !== FOREST_MISSION_GOAL_BARREL || classSources.has(name) || Number(cls.ninit) !== 0) continue;
+      classSources.set(name, { wad: level.wad, volume: level.volume, name, ninit: 0, templateRegs: [] });
+    }
+  }
   for (const record of records) {
     const root = String(record?.door?.target || '');
     if (!/^\d{2}-\d{2}$/.test(root)) continue;
@@ -398,7 +414,7 @@ export function scanReplayObjectiveRandomizer({ Viewer, EC, getWad, project = {}
         const possible = item.kind === 'pickup'
           ? (item.originalClass === 'Pickup_MissionGoal' ? ['Pickup'] : ['Pickup_MissionGoal'])
           : item.kind === 'barrel'
-            ? (item.originalClass === MISSION_GOAL_BARREL ? [normalBarrel] : [MISSION_GOAL_BARREL]) : [];
+            ? (isMissionGoalBarrel(item.originalClass) ? [normalBarrel] : [missionGoalBarrelForRoot(rootRecord.target)]) : [];
         for (const desired of possible) if (desired && !classSources.has(desired)) donorMissing.push(desired);
       }
       rootRecord.coins.donorMissing = [...new Set(donorMissing)];
@@ -460,8 +476,8 @@ function buildCoinChangesForRoot(root, coin, redActive, rng, classSources) {
       desiredClass = red ? 'Pickup_MissionGoal'
         : (item.originalClass === 'Pickup_MissionGoal' ? 'Pickup' : item.originalClass);
     } else if (item.kind === 'barrel') {
-      desiredClass = red ? MISSION_GOAL_BARREL
-        : (item.originalClass === MISSION_GOAL_BARREL ? coin.normalBarrel : item.originalClass);
+      desiredClass = red ? missionGoalBarrelForRoot(root)
+        : (isMissionGoalBarrel(item.originalClass) ? coin.normalBarrel : item.originalClass);
     } else if (item.kind === 'totem') {
       desiredRegs = totemRegsForRedFlag(item, red);
     }
@@ -637,7 +653,7 @@ export function createReplayObjectivePlan(scan, seed = '', { randomizeMissionTyp
           const red = selected.has(item.key);
           let desiredClass = item.originalClass, regs = null;
           if (item.kind === 'pickup') desiredClass = red ? 'Pickup_MissionGoal' : 'Pickup';
-          else if (item.kind === 'barrel') desiredClass = red ? MISSION_GOAL_BARREL : item.originalClass;
+          else if (item.kind === 'barrel') desiredClass = red ? missionGoalBarrelForRoot(root.target) : item.originalClass;
           else if (item.kind === 'totem') regs = totemRegsForRedFlag(item, red);
           const donor = scan.classSources instanceof Map ? scan.classSources.get(desiredClass) : scan.classSources?.[desiredClass];
           coinChanges.push({ ...item, red, desiredClass, desiredRegs: regs,
@@ -1045,9 +1061,9 @@ export function installReplayObjectiveRandomizer({ Viewer, EC, getProject, getWa
       const targetVolumes = coinRoots.flatMap(root => (root.coins?.candidates || []).map(item => item.volume).filter(Boolean));
       const donorNames = new Set(coinRoots.flatMap(root => (root.coins?.candidates || []).flatMap(item => {
         if (item.kind === 'pickup') return item.originalClass === 'Pickup_MissionGoal' ? ['Pickup'] : ['Pickup_MissionGoal'];
-        if (item.kind === 'barrel') return item.originalClass === MISSION_GOAL_BARREL
+        if (item.kind === 'barrel') return isMissionGoalBarrel(item.originalClass)
           ? [item.level.startsWith('30-') ? 'BarrelOfPickupsForest' : item.level.startsWith('50-') ? 'BarrelOfPickupsMoon' : 'BarrelOfPickups']
-          : [MISSION_GOAL_BARREL];
+          : [missionGoalBarrelForRoot(root.target)];
         return [];
       })));
       const donorVolumes = [...donorNames].map(name => scanResult.classSources.get(name)?.volume).filter(Boolean);

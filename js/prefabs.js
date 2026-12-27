@@ -80,7 +80,7 @@ export function sourceClassVariants(sourceReports, targetReports, rootName, sour
   return [...variants.values()];
 }
 
-function classNameUseIndex(source) {
+export function classNameUseIndex(source) {
   if (!source || source.classNameUses) return source && source.classNameUses || {};
   if (!source.A || !source.B) return {};
   const wad = source.w || siWad(source.A, source.B);

@@ -3,8 +3,8 @@
 // this worker. The main UI keeps ownership of the original VOL ArrayBuffers.
 import { readWad, instances, analyseStrats } from './vol-core.js?v=step260-ranxblocker-model-r3';
 import { EC } from './editor-core.js?v=step260-ranxblocker-model-r3';
-import { scanMissionRandomizer, scanEnemyRandomizer } from './mission-randomizer.js?v=step260-ranxblocker-model-r3';
-import { scanReplayObjectiveRandomizer } from './replay-objective-randomizer.js?v=step260-ranxblocker-model-r3';
+import { scanMissionRandomizer, scanEnemyRandomizer } from './mission-randomizer.js?v=step263-dragonwolf-private-variant-safety';
+import { scanReplayObjectiveRandomizer } from './replay-objective-randomizer.js?v=step263-dragonwolf-private-variant-safety';
 
 function makeWorkerContext(input, report) {
   const files = (input.files || []).map(file => ({

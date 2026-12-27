@@ -1,4 +1,5 @@
 import { instances, analyseStrats } from './vol-core.js?v=step216-bundle-textures-1024';
+import { classNameUseIndex } from './prefabs.js?v=step263-dragonwolf-private-variant-safety';
 import { startRandomizerWorker } from './randomizer-worker-client.js?v=step260-ranxblocker-model-r3';
 import { drainRandomizerApplySteps, runRandomizerApplySteps, createRandomizerApplyOverlay } from './randomizer-apply-runtime.js?v=step260-ranxblocker-model-r3';
 import { startRandomizerApplyWorker } from './randomizer-apply-worker-client.js?v=step259-apply-worker-client';
@@ -472,6 +473,13 @@ export const ENEMY_DONOR_ROSTER = Object.freeze([
 ]);
 
 const ENEMY_DONOR_NAMES = new Set(ENEMY_DONOR_ROSTER.map(enemy => enemy.name));
+// The two retail Forest Kappas are bound to level-specific door/turret
+// behaviour. Protect them even if a future archive parser misses their link
+// metadata; other Kappas remain eligible where their own wiring is clear.
+const LEVEL_PROTECTED_ENEMY_CLASSES = new Map([
+  ['30-13|Kappa', '30-13 override: Kappa is wired to the door sequence; never randomized'],
+  ['30-24|Kappa', '30-24 override: Kappa is wired to the turret-door sequence; never randomized']
+]);
 const PROTECTED_ENEMY_CLASS = /^(?:Mine_?LayerRax_Patrol|CopterRanx|(?:Ranx|Rax|Kappa)Captain(?:_|$))/i;
 const DONOR_ARENA_WADS = new Set(['70-09.LCS', '70-10.LCS']);
 // These verified donors declare only the spawner/default-spawn flag in R0.
@@ -480,6 +488,42 @@ const DONOR_ARENA_WADS = new Set(['70-09.LCS', '70-10.LCS']);
 const R0_ONLY_ENEMY_DONORS = new Set(['StrikeForceBallRanx', 'GuardDog', 'SpikeyBagaman']);
 function donorFitsEnemyRegisters(donor, sourceNinit) {
   return donor.ninit >= sourceNinit || (R0_ONLY_ENEMY_DONORS.has(donor.name) && donor.ninit === 1);
+}
+
+// Find donor dependencies (including every class copied with a shared code
+// block) whose names are hard-coded in source scripts. When a target already
+// contains one of these names, conservatively omit the donor for that level:
+// a private alias could otherwise leave the literal script lookup unresolved.
+function enemyDonorScriptVariantRisks(sourceWad, sourceReports, rootName, nameUses) {
+  const classes = sourceWad && sourceWad.classes || [];
+  const classByName = new Map(classes.map(record => [String(record && record.name || ''), record]));
+  const blockMembers = new Map();
+  if (sourceWad && typeof sourceWad.U === 'function') for (const record of classes) {
+    if (!record || !Number.isInteger(record.off)) continue;
+    let block;
+    try { block = sourceWad.U(record.off + 0x0c); }
+    catch (_) { continue; }
+    if (!blockMembers.has(block)) blockMembers.set(block, []);
+    blockMembers.get(block).push(record.name);
+  }
+  const seen = new Set(), queue = [String(rootName || '')];
+  while (queue.length) {
+    const name = queue.shift();
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    for (const dependency of sourceReports && sourceReports[name] && sourceReports[name].classes || []) {
+      if (dependency && !seen.has(dependency)) queue.push(String(dependency));
+    }
+    const classRecord = classByName.get(name);
+    if (classRecord && Number.isInteger(classRecord.off) && sourceWad && typeof sourceWad.U === 'function') {
+      try {
+        const block = sourceWad.U(classRecord.off + 0x0c);
+        for (const sibling of blockMembers.get(block) || []) if (sibling && !seen.has(sibling)) queue.push(String(sibling));
+      } catch (_) { /* The dependency report still provides the readable portion of the closure. */ }
+    }
+  }
+  return [...seen].filter(name => nameUses && Array.isArray(nameUses[name]) && nameUses[name].length)
+    .map(name => ({ name, owners: nameUses[name].slice() }));
 }
 
 // Most enemy classes use R0 as their spawner/default-spawn flag. Rocket_Rax
@@ -519,11 +563,39 @@ function indexLinksByEntity(links) {
   return byEntity;
 }
 
+// Resolve incoming instance references as well as the source entity's own
+// outgoing link-table entries. A door/turret can own the link to an enemy, so
+// checking only linksByEntity.get(enemyIndex) misses the target actor. Keep
+// ordinary EnemyGenerator spawn groups eligible: those links identify the
+// intended enemy slots and the class swap preserves their instance indices.
+function indexIncomingEnemyLinks(entities, S, linksByEntity) {
+  const entityByIndex = new Map((entities || []).map(entity => [entity.i, entity]));
+  const incoming = new Map();
+  for (const [sourceIndex, links] of linksByEntity || []) {
+    const sourceEntity = entityByIndex.get(sourceIndex);
+    const sourceInstance = S.w.instances[sourceIndex];
+    const sourceClass = sourceInstance && S.w.classes[sourceInstance.cls];
+    if (!sourceEntity || !sourceInstance || !sourceClass || !Number.isInteger(sourceClass.ninit)) continue;
+    for (const link of links || []) {
+      const register = Number(link && link[1]);
+      if (!Number.isInteger(register) || register < 0 || register >= sourceClass.ninit) continue;
+      const slot = sourceInstance.init + register * 4;
+      if (!Number.isInteger(slot) || slot < 0 || slot + 4 > S.A.length || S.w.rel.has(slot)) continue;
+      const targetIndex = S.U(slot) >>> 0;
+      if (!entityByIndex.has(targetIndex)) continue;
+      let refs = incoming.get(targetIndex);
+      if (!refs) incoming.set(targetIndex, refs = []);
+      refs.push({ source: sourceIndex, name: String(sourceEntity.n || ''), register });
+    }
+  }
+  return incoming;
+}
+
 export function scanEnemyRandomizer({ Viewer, EC, getWad, project = {}, instanceReader = instances, donorRoster = ENEMY_DONOR_ROSTER, onProgress = () => {} }) {
   const files = (Viewer.files || []).filter(file => LEVEL_WAD.test(String(file && file.name || ''))
     && !file.projectBuildOutput && !file.projectPreviewTarget);
   const filesByName = new Map(files.map(file => [String(file.name).toLowerCase(), file]));
-  const errors = [], excluded = [], missingDonors = [];
+  const errors = [], excluded = [], missingDonors = [], unsafeDonors = [];
   const donorByName = new Map();
   const donorLevelCache = new Map();
 
@@ -545,10 +617,17 @@ export function scanEnemyRandomizer({ Viewer, EC, getWad, project = {}, instance
       if (!donorLevel) {
         const wad = getWad(wadName), S = wad && wad.A && wad.B && EC.SrcCtx(wad.A, wad.B, file);
         if (!S || !S.w) throw new Error('could not parse donor LCS');
-        donorLevel = { S, entities: instanceReader(wad.A, wad.B, file) };
+        const reports = typeof EC.classReports === 'function' ? EC.classReports(S.A, S.B) : {};
+        donorLevel = { S, reports, entities: instanceReader(wad.A, wad.B, file), nameUses: classNameUseIndex(S) };
         donorLevelCache.set(wadName.toLowerCase(), donorLevel);
       }
-      const { S, entities } = donorLevel;
+      const { S, reports, entities, nameUses } = donorLevel;
+      const literalOwners = (nameUses[name] || []).slice();
+      if (literalOwners.length) {
+        unsafeDonors.push({ name, wad: wadName, owners: literalOwners, reason: 'source scripts use this literal class name; a required private class variant would not satisfy those lookups' });
+        continue;
+      }
+      const scriptVariantRisks = enemyDonorScriptVariantRisks(S.w, reports, name, nameUses);
       const instancesForName = entities.filter(entity => entity.n === name);
       if (!instancesForName.length) throw new Error('no instantiated ' + name + ' enemy in ' + wadName);
       const counts = new Set();
@@ -558,7 +637,7 @@ export function scanEnemyRandomizer({ Viewer, EC, getWad, project = {}, instance
         counts.add(classRecord.ninit);
       }
       if (counts.size !== 1) throw new Error(name + ' has inconsistent init-register counts in ' + wadName);
-      donorByName.set(name, { name, wad: wadName, ninit: [...counts][0] });
+      donorByName.set(name, { name, wad: wadName, ninit: [...counts][0], scriptVariantRisks });
     } catch (error) {
       errors.push(wadName + ' ' + name + ': ' + (error && error.message || error));
     }
@@ -567,6 +646,7 @@ export function scanEnemyRandomizer({ Viewer, EC, getWad, project = {}, instance
   const donorPool = donorRoster.map(donor => donorByName.get(donor.name)).filter(Boolean);
   const donorCounts = Object.fromEntries(donorPool.map(donor => [donor.name, donor.ninit]));
   const records = [], classCounts = Object.create(null), protectedCounts = Object.create(null);
+  const targetVariantExclusions = [];
   let scannedLevels = 0;
   const targetFiles = files.filter(file => !isEnemyArenaSource(file));
   let targetFileIndex = 0;
@@ -584,6 +664,28 @@ export function scanEnemyRandomizer({ Viewer, EC, getWad, project = {}, instance
       const entities = instanceReader(wad.A, wad.B, file), S = EC.SrcCtx(wad.A, wad.B, file);
       if (!S || !S.w) throw new Error('could not parse STRAT instances');
       const linksByEntity = indexLinksByEntity(S.w.links);
+      const incomingLinksByEntity = indexIncomingEnemyLinks(entities, S, linksByEntity);
+      const targetClassNames = new Set((S.w.classes || []).map(record => String(record && record.name || '')).filter(Boolean));
+      const potentiallyUnsafeDonors = donorPool.filter(donor =>
+        (donor.scriptVariantRisks || []).some(risk => targetClassNames.has(risk.name)));
+      const targetUnsafeDonors = new Map();
+      // Presence of a same-named dependency is enough to make this a potential
+      // private-variant collision. Be deliberately conservative here instead
+      // of running the full (and expensive) target class-fingerprint analysis
+      // during every background scan: if the destination contains a class
+      // that donor scripts look up by its literal name, never offer that donor
+      // for this level. Levels without that class retain the donor normally.
+      for (const donor of potentiallyUnsafeDonors) {
+        const unsafeVariants = (donor.scriptVariantRisks || []).filter(risk => targetClassNames.has(risk.name));
+        if (!unsafeVariants.length) continue;
+        const names = unsafeVariants.map(item => item.name).join(', ');
+        const exclusion = {
+          level, wad: wadName, donor: donor.name, variants: unsafeVariants,
+          reason: 'target contains script-sensitive dependency class(es) ' + names + '; excluded to prevent a private alias from breaking literal script-name lookups'
+        };
+        targetUnsafeDonors.set(donor.name, exclusion);
+        targetVariantExclusions.push(exclusion);
+      }
       const dataView = new DataView(S.A.buffer, S.A.byteOffset, S.A.byteLength);
       let baseFingerprint = null;
       // Level-specific 10-01 override: Ranx attached to the EnemyGenerator are
@@ -610,9 +712,10 @@ export function scanEnemyRandomizer({ Viewer, EC, getWad, project = {}, instance
       }
       for (const entity of entities) {
         const className = String(entity.n || '');
-        if (PROTECTED_ENEMY_CLASS.test(className)) {
+        const levelProtectionReason = LEVEL_PROTECTED_ENEMY_CLASSES.get(level + '|' + className);
+        if (PROTECTED_ENEMY_CLASS.test(className) || levelProtectionReason) {
           protectedCounts[className] = (protectedCounts[className] || 0) + 1;
-          excluded.push({ level, entity: entity.i, name: className, reason: 'protected enemy: special node/trigger behaviour or level-objective wiring; never randomized' });
+          excluded.push({ level, entity: entity.i, name: className, reason: levelProtectionReason || 'protected enemy: special node/trigger behaviour or level-objective wiring; never randomized' });
           continue;
         }
         if (!ENEMY_DONOR_NAMES.has(className)) continue;
@@ -663,9 +766,21 @@ export function scanEnemyRandomizer({ Viewer, EC, getWad, project = {}, instance
           excluded.push({ level, entity: entity.i, name: className, reason: 'one or more registers link to another level instance; kept unchanged to protect level-specific wiring' });
           continue;
         }
-        const eligibleDonors = donorPool.filter(donor => donor.name !== className && donorFitsEnemyRegisters(donor, classRecord.ninit));
+        const incomingRefs = incomingLinksByEntity.get(entity.i) || [];
+        const nonGeneratorRefs = incomingRefs.filter(ref => ref.name !== 'EnemyGenerator' && ref.name !== 'EnemyGeneratorShield');
+        if (nonGeneratorRefs.length) {
+          const details = nonGeneratorRefs.map(ref => ref.name + ' #' + ref.source + ' R' + ref.register).join(', ');
+          excluded.push({ level, entity: entity.i, name: className, reason: 'another level object links to this enemy (' + details + '); kept unchanged to protect door/turret/trigger wiring' });
+          continue;
+        }
+        const compatibleDonors = donorPool.filter(donor => donor.name !== className && donorFitsEnemyRegisters(donor, classRecord.ninit));
+        const eligibleDonors = compatibleDonors.filter(donor => !targetUnsafeDonors.has(donor.name));
         if (!eligibleDonors.length) {
-          excluded.push({ level, entity: entity.i, name: className, reason: 'no different donor enemy has a compatible register layout or a verified R0-only spawn-flag layout' });
+          const scriptSensitive = compatibleDonors.map(donor => targetUnsafeDonors.get(donor.name)).filter(Boolean);
+          const reason = scriptSensitive.length
+            ? 'all register-compatible donor(s) require private class variants with literal script-name references in ' + wadName
+            : 'no different donor enemy has a compatible register layout or a verified R0-only spawn-flag layout';
+          excluded.push({ level, entity: entity.i, name: className, reason });
           continue;
         }
         const shapeSlot = instance.off + 0x34, pathSlot = instance.off + 0x30;
@@ -695,10 +810,10 @@ export function scanEnemyRandomizer({ Viewer, EC, getWad, project = {}, instance
     || a.level.localeCompare(b.level, undefined, { numeric: true }) || a.index - b.index);
   onProgress({ stage: 'Enemy scan complete', current: 1, total: 1, label: records.length + ' eligible enemy instances' });
   return {
-    records, excluded, errors, missingDonors: [...new Set(missingDonors)], donorPool, donorCounts,
+    records, excluded, errors, missingDonors: [...new Set(missingDonors)], unsafeDonors, targetVariantExclusions, donorPool, donorCounts,
     protectedCounts, classCounts, scannedLevels,
     targetVolumes: [...new Set(records.map(record => record.volume).filter(Boolean))].sort((a, b) => a.localeCompare(b, undefined, { numeric: true })),
-    ready: missingDonors.length === 0 && errors.length === 0 && donorPool.length === donorRoster.length && records.length > 0
+    ready: missingDonors.length === 0 && errors.length === 0 && donorPool.length + unsafeDonors.length === donorRoster.length && donorPool.length > 0 && records.length > 0
   };
 }
 
@@ -1145,6 +1260,7 @@ export function installMissionRandomizer({ Viewer, EC, getProject, getWad, summa
     const lines = [];
     for (const item of enemyScanResult.excluded || []) lines.push(item.level + ' #' + item.entity + ' ' + item.name + ': ' + item.reason);
     for (const error of enemyScanResult.errors || []) lines.push('scan error: ' + error);
+    for (const donor of enemyScanResult.unsafeDonors || []) lines.push('unsafe donor omitted: ' + donor.name + ' from ' + donor.wad + ' (' + donor.reason + (donor.owners && donor.owners.length ? '; referenced by ' + donor.owners.join(', ') : '') + ')');
     for (const wad of enemyScanResult.missingDonors || []) lines.push('missing donor level: ' + wad);
     node.textContent = lines.length ? lines.join('\n') : 'No protected or skipped enemy instances.';
   };
@@ -1278,7 +1394,21 @@ export function installMissionRandomizer({ Viewer, EC, getProject, getWad, summa
       if (enemyScanTask !== task) return null;
       const missing = enemyScanResult.missingDonors.length ? 'Missing combat-arena donor level(s): ' + enemyScanResult.missingDonors.join(', ') + '. ' : '';
       const protectedCount = Object.values(enemyScanResult.protectedCounts).reduce((sum, count) => sum + count, 0);
-      const statusText = missing + 'Scanned ' + enemyScanResult.scannedLevels + ' non-arena LCS level(s). Target volumes with eligible enemies: ' + (enemyScanResult.targetVolumes.join(', ') || 'none') + '. Found ' + enemyScanResult.records.length + ' eligible enemy instance(s). Protected enemies seen: ' + protectedCount + '. Donor roster: ' + enemyScanResult.donorPool.length + '/' + ENEMY_DONOR_ROSTER.length + ' classes verified.';
+      const unsafeCount = (enemyScanResult.unsafeDonors || []).length;
+      const targetVariantExclusions = enemyScanResult.targetVariantExclusions || [];
+      const targetUnsafeCount = targetVariantExclusions.length;
+      const targetUnsafeGroups = new Map();
+      for (const exclusion of targetVariantExclusions) {
+        const group = targetUnsafeGroups.get(exclusion.donor) || { levels: [], variants: [] };
+        if (!group.levels.includes(exclusion.level)) group.levels.push(exclusion.level);
+        for (const variant of exclusion.variants || []) {
+          const description = variant.name + (variant.owners && variant.owners.length ? ' via ' + variant.owners.join('/') : '');
+          if (!group.variants.includes(description)) group.variants.push(description);
+        }
+        targetUnsafeGroups.set(exclusion.donor, group);
+      }
+      const targetUnsafeSummary = [...targetUnsafeGroups].map(([donor, group]) => donor + ' (' + group.variants.join(', ') + ') in ' + group.levels.join(', ')).join('; ');
+      const statusText = missing + 'Scanned ' + enemyScanResult.scannedLevels + ' non-arena LCS level(s). Target volumes with eligible enemies: ' + (enemyScanResult.targetVolumes.join(', ') || 'none') + '. Found ' + enemyScanResult.records.length + ' eligible enemy instance(s). Protected enemies seen: ' + protectedCount + '. Import-safe donors: ' + enemyScanResult.donorPool.length + '/' + ENEMY_DONOR_ROSTER.length + (unsafeCount ? ' (' + unsafeCount + ' globally script-sensitive donor(s) omitted).' : ' verified.') + (targetUnsafeCount ? ' Destination-specific donor exclusions: ' + targetUnsafeSummary + '.' : '');
       const requiredAvls = [...new Set(['70.vol', ...enemyScanResult.targetVolumes])];
       const missingAvls = requiredAvls.filter(volume => !avlOk(volume)).map(volume => volume.replace(/\.vol$/i, '.avl'));
       const audioNote = missingAvls.length ? '\nFor full sound-dependent class imports, load the paired audio archive(s): ' + missingAvls.join(', ') + '. Missing audio archives cause Apply to stop and roll back the whole batch.' : '';

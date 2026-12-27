@@ -69,7 +69,7 @@ export function startRandomizerWorker({ task, Viewer, project, payload = {}, onP
       return;
     }
     try {
-      worker = new Worker(new URL('./randomizer-worker.js?v=step258-background-scan', import.meta.url), { type: 'module' });
+      worker = new Worker(new URL('./randomizer-worker.js?v=step263-dragonwolf-private-variant-safety', import.meta.url), { type: 'module' });
     } catch (error) {
       settled = true;
       reject(new Error('Could not start the background randomizer worker: ' + (error && error.message || error)));
