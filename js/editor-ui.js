@@ -2,22 +2,22 @@
 // Parser, editor, assembler, and viewer APIs are imported directly.
 import {
   parseVol, readWad, r2, siWad, instances, fixups
-} from './vol-core.js?v=step216-bundle-textures-1024';
-import { EC } from './editor-core.js?v=step260-ranxblocker-model-r3';
+} from './vol-core.js?v=step283-d3d-stage-alpha-preview';
+import { EC } from './editor-core.js?v=step283-d3d-stage-alpha-preview';
 import { IA } from './strat-assembler.js?v=step231-duplicate-class-null-fix';
-import { Viewer, setTriggerOverlayRender, setPathOverlayRender } from './viewer.js?v=step260-ranxblocker-model-r3';
-import { installModelEditor } from './models-panel.js?v=step260-ranxblocker-model-r3';
+import { Viewer, setTriggerOverlayRender, setPathOverlayRender } from './viewer.js?v=step284-native-blend-screen-overlay';
+import { installModelEditor } from './models-panel.js?v=step284-native-blend-screen-overlay';
 import { installLevelModelPanel } from './level-models.js?v=step242-standalone-project-editability';
 import { installScriptEditor } from './script-editor.js?v=step227-script-sound-import';
-import { installTexturePanel } from './textures-panel.js?v=step216-bundle-textures-1024';
+import { installTexturePanel } from './textures-panel.js?v=step283-d3d-stage-alpha-preview';
 import { installSoundPanel } from './sounds-panel.js?v=step229-sound-panel';
 import { installTintUi } from './class-tint.js';
 import { installPlayableCharacterPanel, discoverPlayableCharacterTargets, patchPlayableCharacterWad, DEFAULT_PLAYABLE_CHARACTER, NATIVE_NPC_PROFILES } from './playable-character.js?v=step242-standalone-project-editability';
-import { installProjectManager } from './project-manager.js?v=step250-class-import-retention';
+import { installProjectManager } from './project-manager.js?v=step276-lcm-material-transparency';
 import { verifyPatchBaseArchives, MAX_PATCH_FILE_BYTES } from './patch-format.js?v=step240-distributable-patch-import';
-import { installEntityEditor } from './entity-editor.js?v=step260-ranxblocker-model-r3';
-import { installMissionRandomizer } from './mission-randomizer.js?v=step266-guardian-level-shuffle';
-import { installReplayObjectiveRandomizer } from './replay-objective-randomizer.js?v=step264-kappa-destination-aware-safety';
+import { installEntityEditor } from './entity-editor.js?v=step277-lcm-runtime-material-opacity';
+import { installMissionRandomizer } from './mission-randomizer.js?v=step271-enemy-model-copy-cache-fix';
+import { installReplayObjectiveRandomizer } from './replay-objective-randomizer.js?v=step271-enemy-model-copy-cache-fix';
 import { installPrefabManager } from './prefabs.js?v=step264-kappa-destination-aware-safety';
 import { findLoadedSourceWad, missingSourceWads, sourceArchivePrompt } from './source-archive-policy.js?v=step241-prefab-source-archive-fallback';
 
@@ -423,7 +423,7 @@ Viewer.$('ed_stb').onclick=async()=>{try{if(!isVol())throw'load a .vol first';co
 buildScriptWadsFp=installScriptEditor({Viewer,IA,EC,getWad,wadOf,isVol,volOf,getVolName:()=>volName,getProject:()=>PRJ}).scriptWadsFp;
 
 // Project open/save and VOL/AVL patching are handled by their own module.
-const texturePanel=installTexturePanel({Viewer,getProject:()=>PRJ,getWad,onChange:()=>{resetModelCaches();summary();try{Viewer.refresh()}catch(e){console.error(e)}}});
+const texturePanel=installTexturePanel({Viewer,EC,getProject:()=>PRJ,getWad,onChange:()=>{resetModelCaches();summary();try{Viewer.refresh()}catch(e){console.error(e)}}});
 const soundPanel=installSoundPanel({Viewer,EC,getProject:()=>PRJ,getWad,volOf,avlOk,getAudioPca,onChange:()=>summary()});
 const levelModelPanel=installLevelModelPanel({Viewer,THREE:globalThis.THREE,getProject:()=>PRJ,setProject:j=>{PRJ=j},EC,getWad});
 levelModelPanel.syncFromProject();

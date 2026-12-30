@@ -1,10 +1,10 @@
 // Replay-objective type, placement and target randomizer.
 // Operates on each destination LCS plus its StreamNextArea / SetNextArea closure.
 // Mission types are assigned without duplicates per level; authored target values are reused when available.
-import { instances } from './vol-core.js?v=step216-bundle-textures-1024';
+import { instances } from './vol-core.js?v=step283-d3d-stage-alpha-preview';
 import { startRandomizerWorker } from './randomizer-worker-client.js?v=step261-forest-red-coin-barrel';
 import { drainRandomizerApplySteps, runRandomizerApplySteps, createRandomizerApplyOverlay } from './randomizer-apply-runtime.js?v=step260-ranxblocker-model-r3';
-import { startRandomizerApplyWorker } from './randomizer-apply-worker-client.js?v=step261-forest-red-coin-barrel';
+import { startRandomizerApplyWorker } from './randomizer-apply-worker-client.js?v=step271-enemy-model-copy-cache-fix';
 
 const LEVEL_WAD = /^(\d{2}-\d{2})\.LCS$/i;
 const RED_COIN_OBJECTS = new Set([

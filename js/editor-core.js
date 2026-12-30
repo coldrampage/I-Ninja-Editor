@@ -1,7 +1,7 @@
 import {
   analyseStrats, SiAn, fixups, parseTga, parseVol, parseMaterialResources,
   siCstr, siDisasm, siPrint, siWad, siClass
-} from './vol-core.js?v=step216-bundle-textures-1024';
+} from './vol-core.js?v=step283-d3d-stage-alpha-preview';
 import {parseIninjaModelBundle, parseIninjaModelTextures, base64ToBytes} from './custom-models.js?v=step216-bundle-textures-1024';
 import {staticModelTemplateA, staticModelTemplateB, collisionModelTemplateA, collisionModelTemplateB, renderTemplateA, renderTemplateB, customModelTemplateLayout} from './custom-model-templates.js?v=step216-bundle-textures-1024';
 
@@ -374,7 +374,15 @@ function patchLcs(A0,B0,ops,wadName,srcWad,env){
   if(!names.length)continue;   // root and all recorded source variants are already present
   const T=SrcCtx(A0,B0),cls=n=>(aliases[n]&&tc.has(aliases[n])?tc.get(aliases[n]):tc.get(n));
   const preserveExternalEvents=k.preserveExternalEvents==null?k.from.w.toLowerCase()===wadName.toLowerCase():!!k.preserveExternalEvents;
-  const r=transplantClasses(A0,B0,S,names,{res:resResolver(S,T).hook,cls,addRes:true,snd:env&&env.snd},{allowDup:variants.length>0,aliases,preserveExternalEvents});
+  // Enemy donor class plans may require exact mesh-part records. A part's
+  // geometry/material is not a sufficient identity: its transform, bind,
+  // attachment and split-chain fields are level/model specific. Preserve the
+  // source part records for these imports while still resolving immutable
+  // mesh/material/texture dependencies normally.
+  const forceCopyTypes=Array.isArray(k.forceCopyTypes)
+   ? [...new Set(k.forceCopyTypes.filter(t=>t===0x21||t===0x22))]
+   : undefined;
+  const r=transplantClasses(A0,B0,S,names,{res:resResolver(S,T).hook,cls,addRes:true,snd:env&&env.snd},{allowDup:variants.length>0,aliases,preserveExternalEvents,forceCopyTypes});
   // r.codeBlockMap uses the code-block addresses that existed immediately
   // before this transplant. Resolve those addresses back to the original LCS
   // offsets BEFORE applying this transplant's code-region relocation delta.
@@ -1514,9 +1522,11 @@ function ResIndex(S){const A=S.A,U=S.U,memo=new Map(),SOUND=[0x113,0x115];let no
   if(depth>400)return'deep';memo.set(o,'cyc');const e=Math.min(S.next(o)??A.length,A.length);let hh=2166136261;const len=e-o;
   for(let p=o;p+4<=e;p+=4){let v=U(p);if(S.w.rel.has(p)){const th=hashAt(v,depth+1);let x=0;for(let i=0;i<th.length;i++)x=Math.imul(x^th.charCodeAt(i),16777619);v=x}hh^=v;hh=Math.imul(hh,16777619)}
   nodes++;const r=(hh>>>0).toString(16)+':'+len;memo.set(o,r);return r};
- // object meshes are identified by their geometry (vertex + index bytes), parts by mesh + material, skeletons by their bone names
- const fnvB=(lo,n)=>{let h=2166136261;for(let i=0;i<n;i++){h^=A[lo+i];h=Math.imul(h,16777619)}return(h>>>0).toString(16)};
- const meshKey=m=>{const str=U(m+8),nv=U(m+12),vp=U(m+16),ni=U(m+20),ip=U(m+24);if(!nv||!ni||vp+nv*str>A.length||ip+2*ni>A.length)return null;return'mesh:'+nv+':'+ni+':'+fnvB(vp,nv*str)+fnvB(ip,2*ni)};
+ // Object meshes are identified by their geometry. Model parts are matched
+ // by mesh geometry + material for cross-level imports. Enemy randomization
+ // adds destination-specific exclusions/native donor variants for levels where
+ // that equivalence is not sufficient to preserve a rig or split model.
+ const meshKey=m=>{const str=U(m+8),nv=U(m+12),vp=U(m+16),ni=U(m+20),ip=U(m+24);if(!nv||!ni||vp+nv*str>A.length||ip+2*ni>A.length)return null;let hh=2166136261;for(let i=0;i<nv*str;i++){hh^=A[vp+i];hh=Math.imul(hh,16777619)}let h2=2166136261;for(let i=0;i<ni*2;i++){h2^=A[ip+i];h2=Math.imul(h2,16777619)}return'mesh:'+nv+':'+ni+':'+(hh>>>0).toString(16)+(h2>>>0).toString(16)};
  const inlineNames=o=>{const e=Math.min(S.next(o)??A.length,o+0x200,A.length),out=[];for(let p=o;p<e;p++){let q=p;while(q<e&&((A[q]>=65&&A[q]<=90)||(A[q]>=97&&A[q]<=122)||(A[q]>=48&&A[q]<=57)||A[q]===32||A[q]===95||A[q]===46))q++;if(q-p>=4&&(q>=e||A[q]===0)){out.push(String.fromCharCode(...A.subarray(p,q)));p=q}}return out.join('/')};
  // a sound handle (0x115) and the bank it points at (0x113) must NOT share a key: matching a handle to an existing bank made the copy point at raw audio data (crash when the sound plays)
  const key=o=>{const t=S.res.get(o);if(t===0x115)return 'h115:'+hashAt(o,0);if(t===0x113)return hashAt(o,0);
@@ -2310,6 +2320,48 @@ function parseModels(A,B){const imp=fixups(B),meshes=imp[0x80000024]||[],vertexB
  // Native references are authoritative about class ownership.  Descriptor
  // identity (address + role), not display name, is the group key.
  const scriptInfo=Object.create(null);let scriptAnalysis=null;try{scriptAnalysis=analyseStrats(A,B,scriptInfo)}catch(e){console.warn('model-name analysis failed',e)}const modelRefs=scriptAnalysis?.modelRefs||[];const resolvedModelRefs=[];
+ // LCS blend state belongs to the live STRAT/drawable, not to its material.
+ // Retain script evidence at model-group scope and only promote unconditional
+ // literal entry writes to a stable preview hint. Handler/subroutine/conditional
+ // writes are runtime-dependent and must never be flattened into a fixed mode.
+ const scriptClassesByName=new Map();for(const key of scriptAnalysis?.keys||[]){const ci=scriptInfo[key];if(!ci?.name)continue;const rows=scriptClassesByName.get(ci.name)||[];rows.push(ci);scriptClassesByName.set(ci.name,rows)}
+ const inferOneClassBlendHint=className=>{
+  const classRows=scriptClassesByName.get(className)||[],calls=[];
+  for(const ci of classRows)for(const call of ci.parameters||[])if(['Strat_SetFlag400000','Strat_SetFlag100000','Strat_SetFlag1000000'].includes(call.native))calls.push({...call,className});
+  if(!calls.length)return null;
+  const knownLaserNames=new Set(['Mountain_Cloud_Crates_Lazer','Mountain_Cloud_Crates_Barrier']);
+  const direct=calls.filter(call=>call.scope==='entry'&&!(call.controlFlow||[]).length&&call.args?.[0]?.type==='b'&&call.args[0].valueKind==='i'&&(call.args[0].value===0||call.args[0].value===1)&&call.args[0].source&&!call.args[0].source.relocated);
+  // This exact class signature is backed by the recovered PC renderer update
+  // at 0x410880, which sets/clears additive bit 0x200000 from live frame and
+  // parent state. Do not generalise the combined flag signature to other STRATs.
+  if(knownLaserNames.has(className)&&direct.length===calls.length&&direct.some(x=>x.native==='Strat_SetFlag400000'&&x.args[0].value===1)&&direct.some(x=>x.native==='Strat_SetFlag100000'&&x.args[0].value===1)){
+   return{status:'runtime-derived',operation:'additive',source:'script+renderer-rule',confidence:'class-specific',classes:[className],evidence:'Known Mountain Cloud laser renderer path: the class enables its paired blend flags and native update 0x410880 sets/clears drawable additive bit 0x200000 from live frame/parent state.'};
+  }
+  const dynamic=calls.filter(call=>call.scope!=='entry'||(call.controlFlow||[]).length||!direct.includes(call));
+  if(dynamic.length){const evidence=dynamic.slice(0,4).map(call=>call.native+' ('+(call.scope||'unknown scope')+((call.controlFlow||[]).length?' inside '+call.controlFlow.map(x=>x.kind).join('/'):'')+')').join('; ');return{status:'runtime-dependent',operation:null,source:'script',confidence:'low',classes:[className],evidence:'Blend setter changes outside an unconditional entry literal; runtime state may change after creation. '+evidence};}
+  const state=new Map();for(const call of direct.sort((a,b)=>a.call-b.call))state.set(call.native,call.args[0].value===1);
+  const active=[...state].filter(([,enabled])=>enabled).map(([native])=>native);
+  if(!active.length)return{status:'no-active-flag',operation:null,source:'script',confidence:'high',classes:[className],evidence:'The analysed entry script only clears known blend flags; no fixed transparent mode is enabled.'};
+  const modes=new Set(active.map(native=>native==='Strat_SetFlag400000'?'subtractive':'normal'));
+  if(modes.size!==1)return{status:'runtime-dependent',operation:null,source:'script',confidence:'low',classes:[className],evidence:'The entry script enables multiple different blend-flag families ('+active.join(', ')+'); native drawable state must be resolved at runtime.'};
+  const operation=[...modes][0];
+  return{status:'stable',operation,source:'script',confidence:'high',classes:[className],evidence:'Unconditional model-class entry writes enable '+active.join(' and ')+'. The PC renderer maps '+(operation==='subtractive'?'Strat_SetFlag400000':'Strat_SetFlag100000 / Strat_SetFlag1000000')+' to '+(operation==='subtractive'?'SRCALPHA / ONE / REVSUBTRACT':'SRCALPHA / INVSRCALPHA / ADD')+'.'};
+ };
+ const inferScriptBlendHint=classNames=>{
+  const names=[...new Set((classNames||[]).filter(Boolean))].sort();if(!names.length)return null;
+  const perClass=names.map(name=>({name,hint:inferOneClassBlendHint(name)}));
+  const withHints=perClass.filter(row=>row.hint);
+  if(!withHints.length)return null;
+  // Drawable flags belong to each live STRAT instance, not to its shared
+  // descriptor. Never promote one script's state across other classes using
+  // the same model group when those classes have no matching evidence.
+  const missing=perClass.filter(row=>!row.hint).map(row=>row.name);
+  if(missing.length){return{status:'runtime-dependent',operation:null,source:'shared-descriptor-script-review',confidence:'low',classes:names,evidence:'This model descriptor is shared by multiple script classes, but blend flags were not found for: '+missing.join(', ')+'. Per-object drawable state cannot safely be inferred for the shared preview.'};}
+  const signatures=new Set(withHints.map(({hint})=>hint.status+'|'+(hint.operation||'')));
+  if(signatures.size!==1){return{status:'runtime-dependent',operation:null,source:'shared-descriptor-script-review',confidence:'low',classes:names,evidence:'Classes sharing this model descriptor do not have matching blend-state evidence: '+withHints.map(({name,hint})=>name+'='+hint.status+(hint.operation?'/'+hint.operation:'')).join('; ')+'. The preview leaves the shared geometry in its runtime-dependent state.'};}
+  const first=withHints[0].hint;
+  return{...first,classes:names,evidence:withHints.map(({name,hint})=>name+': '+hint.evidence).join(' | ')};
+ };
  // Literal retail classes carry their model table address in the script. The
  // portable generic collision class instead calls Strat_SetModelCollide(r0):
  // each STRAT instance supplies its own table through initial register 0.
@@ -2371,11 +2423,24 @@ function parseModels(A,B){const imp=fixups(B),meshes=imp[0x80000024]||[],vertexB
   for(const x of found){g.roots.push(x.root);g.rootDetails.push({offset:x.off,part:x.root,role:'candidate-root'});for(const p of x.chain)addPartEvidence(g,p,{via:'descriptor-part-chain',root:x.root,rootOffset:x.off,role:'candidate'})}
   descriptorCandidates.push(g);
  }
- // Part -> owning model descriptor. Every part record stores a relocated pointer to its model descriptor
- // in the last words of the record (part+0x130 for the common record size, up to ~+0x1c0 for longer records).
- // This is direct, script-independent ownership: it reproduces all ten confirmed 10-00 models and links 99%+ of parts in every level checked.
+ // Part -> owning model descriptor. The part's +0x38 pointer targets its
+ // draw-range/sidecar record; that record's +0x0c field is the relocated owner
+ // descriptor. In unmodified retail files this sidecar often happens to sit
+ // at part+0x124, which made the old absolute part+0x130 scan appear valid.
+ // copyGraph allocates sidecars independently, however, so after a cross-level
+ // import that fixed offset can land inside an unrelated copied resource and
+ // falsely attach body parts from Rax to split_Rax (or vice versa). Follow the
+ // actual pointer instead; this remains correct after relocation and copying.
  const ownerOf=new Map();
- for(const p of parts){for(let off=0x120;off<0x1c8;off+=4){const l=p+off;if(l+4>A.length||!imp.rel.has(l))continue;const dd=rd(l);if(dd%16||!readModelName(dd)||!(imp.rel.has(dd)||imp.rel.has(dd+4)))continue;ownerOf.set(p,dd);break}}
+ for(const p of parts){
+  const sideSlot=p+0x38;
+  if(!imp.rel.has(sideSlot))continue;
+  const side=rd(sideSlot),ownerSlot=side+0x0c;
+  if(ownerSlot<0||ownerSlot+4>A.length||!imp.rel.has(ownerSlot))continue;
+  const dd=rd(ownerSlot);
+  if(dd%16||!readModelName(dd)||!(imp.rel.has(dd)||imp.rel.has(dd+4)))continue;
+  ownerOf.set(p,dd);
+ }
  let ownerMismatches=0;
  {const byDesc=new Map();for(const g of modelGroups){if(g.descriptor==null)continue;if(!byDesc.has(g.descriptor))byDesc.set(g.descriptor,[]);byDesc.get(g.descriptor).push(g);for(const p of g._partSet){const o=ownerOf.get(p);if(o!==undefined&&o!==g.descriptor){ownerMismatches++;(g.ownerMismatch=g.ownerMismatch||[]).push({p,owner:o,ownerName:readModelName(o)})}}}
   const owned=new Map();for(const [p,dd] of ownerOf){if(!owned.has(dd))owned.set(dd,[]);owned.get(dd).push(p)}
@@ -2383,7 +2448,7 @@ function parseModels(A,B){const imp=fixups(B),meshes=imp[0x80000024]||[],vertexB
    for(const g of gs){for(const p of ps2)if(!g._partSet.has(p))addPartEvidence(g,p,{via:'part-backlink',role:'owner'});g.backlinkParts=ps2.length;
     if(g.suppressed&&g.source==='descriptor'&&ps2.length>=g._partSet.size*0.95){g.suppressed=false;g.confidence='backlink-verified';g.reviewNote='Every part record points back to this descriptor, so this is one model (e.g. a whole boss arena).'}}}}
  // Materialise each group's complete unique part list and all memberships.
- for(const g of modelGroups){g.classes=[...g._classes].filter(Boolean).sort();g.entryClasses=[...g._entryClasses].filter(Boolean).sort();g.handlerClasses=[...g._handlerClasses].filter(Boolean).sort();g.probableClasses=[...(g._prob||[])].filter(c=>!g._classes.has(c)).sort();if(!g.classes.length&&g.probableClasses.length)g.classes=g.probableClasses;delete g._prob;g.natives=[...g._natives].sort();g.classTableRefs=[...new Map((g.classTableRefs||[]).map(x=>[x.cls+'|'+x.table,x])).values()];const rows=[];for(const poff of g._partSet)for(const M of(partRows.get(poff)||[]))if(!rows.includes(M))rows.push(M);rows.sort((a,b)=>out.indexOf(a)-out.indexOf(b));g.parts=rows.map(M=>({m:M.off,p:M.poff}));
+ for(const g of modelGroups){g.classes=[...g._classes].filter(Boolean).sort();g.entryClasses=[...g._entryClasses].filter(Boolean).sort();g.handlerClasses=[...g._handlerClasses].filter(Boolean).sort();g.probableClasses=[...(g._prob||[])].filter(c=>!g._classes.has(c)).sort();if(!g.classes.length&&g.probableClasses.length)g.classes=g.probableClasses;g.scriptBlendHint=inferScriptBlendHint([...g._classes].filter(Boolean).sort());delete g._prob;g.natives=[...g._natives].sort();g.classTableRefs=[...new Map((g.classTableRefs||[]).map(x=>[x.cls+'|'+x.table,x])).values()];const rows=[];for(const poff of g._partSet)for(const M of(partRows.get(poff)||[]))if(!rows.includes(M))rows.push(M);rows.sort((a,b)=>out.indexOf(a)-out.indexOf(b));g.parts=rows.map(M=>({m:M.off,p:M.poff}));
   if(g.suppressed)for(const M of rows){M.modelCandidateGroups=M.modelCandidateGroups||[];M.modelCandidateGroups.push(g.id)}else for(const M of rows){const a=memberships.get(M.poff)||[];a.push(g);memberships.set(M.poff,a)}delete g._partSet;delete g._classes;delete g._entryClasses;delete g._handlerClasses;delete g._natives;}
  // Conservative fallback: only confirmed previous-part chains create a fallback
  // group. Adjacent relocation words are recorded as possible structure, never
@@ -2394,8 +2459,33 @@ function parseModels(A,B){const imp=fixups(B),meshes=imp[0x80000024]||[],vertexB
  // memberships and explicitly flag ambiguity. Verified data can override this
  // primary choice later without deleting the underlying evidence.
  const priority=g=>g.source==='groundtruth'?1000:g.source==='script'?(g.kind==='model'?700:g.kind==='collision'?450:g.kind==='attachment'?430:g.kind==='shadow'?420:400):g.source==='descriptor'?200:g.source==='part-chain'?50:0;
- for(const M of out){const gs=memberships.get(M.poff)||[];gs.sort((a,b)=>priority(b)-priority(a)||((b.refs||0)-(a.refs||0))||((a.descriptor??0)-(b.descriptor??0))||a.id.localeCompare(b.id));M.modelMemberships=gs.map(g=>g.id);M.modelOwner=ownerOf.get(M.poff)||0;const primary=gs[0];
-  if(primary){M.modelGroup=primary.id;M.modelKind=primary.kind;M.modelSource=primary.source;M.modelName=primary.displayName||primary.name;M.modelClasses=primary.classes||[];M.modelNatives=primary.natives||[];M.modelDescriptor=primary.descriptor;const ix=primary.parts.findIndex(p=>p.p===M.poff);M.modelPartIndex=ix+1;M.modelPartCount=primary.parts.length;M.modelMembershipConflict=gs.filter(g=>g.kind==='model'&&g.source==='script').length>1;M.modelAlsoIn=gs.slice(1).map(g=>g.id)}
+ // Resolve native LCS model draw-list membership from the descriptor's two
+ // roots. The per-part +0x44 link is shared by both lists; the roots at +0/+4
+ // distinguish the opaque and translucent passes.
+ const nativeQueueByPart=new Map();
+ for(const dd of new Set(ownerOf.values()))for(const [slot,queue] of [[0,'opaque'],[4,'translucent']]){
+  if(!imp.rel.has(dd+slot))continue;let cur=rd(dd+slot);const seen=new Set();
+  while(cur&&pset.has(cur)&&!seen.has(cur)){seen.add(cur);nativeQueueByPart.set(cur,queue);const link=cur+0x44,next=rd(link);if(next&&!imp.rel.has(link))break;cur=next}
+ }
+ for(const M of out){const gs=memberships.get(M.poff)||[];gs.sort((a,b)=>priority(b)-priority(a)||((b.refs||0)-(a.refs||0))||((a.descriptor??0)-(b.descriptor??0))||a.id.localeCompare(b.id));M.modelMemberships=gs.map(g=>g.id);M.modelOwner=ownerOf.get(M.poff)||0;
+  if(M.poff&&M.poff+0x28<=A.length){M.partColour=rd(M.poff+0x14)>>>0;M.partOpacity=((M.partColour>>>24)&255)/255;M.partRenderCode=rd(M.poff+0x24)>>>0;M.modelRenderQueue=nativeQueueByPart.get(M.poff)||null;M.partFlags=rd(M.poff+0x40)>>>0;}
+  const primary=gs[0];
+  if(primary){M.modelGroup=primary.id;M.modelKind=primary.kind;M.modelSource=primary.source;M.modelName=primary.displayName||primary.name;M.modelClasses=primary.classes||[];M.modelNatives=primary.natives||[];M.modelScriptBlendHint=primary.scriptBlendHint||null;M.modelDescriptor=primary.descriptor;const ix=primary.parts.findIndex(p=>p.p===M.poff);M.modelPartIndex=ix+1;M.modelPartCount=primary.parts.length;M.modelMembershipConflict=gs.filter(g=>g.kind==='model'&&g.source==='script').length>1;M.modelAlsoIn=gs.slice(1).map(g=>g.id)}
+ }
+ // Some LCS effect objects split one translucent effect across several draw
+ // parts. When every part in a single-class group is in the native translucent
+ // queue and at least one part is a visibly soft, low-opacity carrier, infer
+ // additive for the group as a structural effect pattern. This is intentionally
+ // narrower than promoting script flags, which belong to the live STRAT.
+ const modelPartByOffset=new Map(out.filter(M=>M.poff).map(M=>[M.poff,M]));
+ for(const g of modelGroups){
+  if(g.kind!=='model'||g.classes?.length!==1||!g.parts||g.parts.length<2||g.parts.length>8)continue;
+  const rows=g.parts.map(part=>modelPartByOffset.get(part.p)).filter(Boolean);
+  if(rows.length!==g.parts.length||rows.some(M=>M.modelMembershipConflict||M.modelRenderQueue!=='translucent'))continue;
+  const softCarrier=rows.some(M=>M.partOpacity<=0.70&&M.tex?.soft===true&&(M.partRenderCode===0x0d||M.partRenderCode===0x13));
+  if(!softCarrier)continue;
+  const hint={operation:'additive',status:'structural-effect-group',source:'native-lcs-part-structure',evidence:'all parts use the native translucent queue and this group contains a reduced-alpha soft carrier with the effect render code; inferred as one additive effect group'};
+  for(const M of rows)M.modelGroupEffectPreviewHint=hint;
  }
  const membershipConflicts=out.filter(M=>M.modelMembershipConflict).length;
  const entryModelRefs=Object.create(null);for(const ref of modelRefs){if(ref.scope!=='entry'||!ref.cls||!['Strat_SetModel','Strat_SetModelEx','Strat_SetModelCollide'].includes(ref.native))continue;(entryModelRefs[ref.cls]||(entryModelRefs[ref.cls]=[])).push({cls:ref.cls,native:ref.native,call:ref.call,arg:ref.arg,argRegister:ref.argRegister,table:Number.isInteger(ref.table)?ref.table:null,register:Number.isInteger(ref.register)?ref.register:null,conditions:Array.isArray(ref.conditions)?ref.conditions:[]})}for(const rows of Object.values(entryModelRefs))rows.sort((a,b)=>a.call-b.call);

@@ -1,9 +1,10 @@
 // Models panel: browsing parsed meshes, previewing and assigning 3D overlays.
-import { siWad, SiAn, alphaProps, parseTga, parseMaterialResources, instances as parseLcsInstances } from './vol-core.js?v=step216-bundle-textures-1024';
+import { siWad, SiAn, alphaProps, parseTga, parseMaterialResources, instances as parseLcsInstances } from './vol-core.js?v=step283-d3d-stage-alpha-preview';
 import { parseIninjaModelBundle, bytesToBase64, base64ToBytes, editorPreviewUvs } from './custom-models.js?v=step216-bundle-textures-1024';
-import { setEntityOverlayRefresh, setEntityOverlayUpdater, setExtraEntityProvider } from './viewer.js?v=step260-ranxblocker-model-r3';
+import { setEntityOverlayRefresh, setEntityOverlayUpdater, setExtraEntityProvider } from './viewer.js?v=step284-native-blend-screen-overlay';
 import { resolveEntryModelSelection, cloneAwareEntryModelQuery, isNonRenderingMapClass } from './entry-models.js?v=step238-nonvisual-appearance-policy';
-import { resolveModelMaterialPasses, modelMaterialPassIsDynamic, modelMaterialPassState } from './model-material-preview.js?v=step233-uv-rotation-direction';
+import { resolveModelMaterialPasses, modelMaterialPassIsDynamic, modelMaterialPassState, modelMaterialPreviewBlendProperties, modelMaterialLcsSoftAlphaOverlayHint } from './model-material-preview.js?v=step284-native-blend-screen-overlay';
+import { lcsPreviewBlendHint, LCS_PREVIEW_BLEND_OPTIONS } from './surface-tools.js?v=step283-d3d-stage-alpha-preview';
 import { resolveLoadedSceneSky } from './sky-environment.js?v=step260-ranxblocker-model-r3';
 
 export function installModelEditor({Viewer, THREE, EC, getProject, getWad, wadOf, summary}) {
@@ -55,29 +56,58 @@ const registryGroupCaption=(g,n)=>{const role=g.source==='groundtruth'?'confirme
 const texOf=t=>{if(!t)return null;if(t.x)return t.x;const x=new THREE.DataTexture(t.rgba,t.w,t.h,THREE.RGBAFormat);x.wrapS=x.wrapT=THREE.RepeatWrapping;x.magFilter=THREE.LinearFilter;x.minFilter=THREE.LinearMipmapLinearFilter;x.generateMipmaps=true;x.needsUpdate=true;return t.x=x};
 function modelMaterialResourcesOf(w){if(modelMaterialResources.has(w))return modelMaterialResources.get(w);const wad=getWad(w);const rows=wad?parseMaterialResources(wad.A,wad.B):[];const byOffset=new Map(rows.map(r=>[r.offset,r]));modelMaterialResources.set(w,byOffset);return byOffset}
 function modelTextureOf(w,offset){if(!Number.isInteger(offset)||offset<=0)return null;const key=w+'|'+offset;if(modelTextureCache.has(key))return modelTextureCache.get(key);const wad=getWad(w),image=wad?parseTga(wad.A,offset):null;if(!image?.rgba){modelTextureCache.set(key,null);return null}const record={image,texture:texOf(image)};modelTextureCache.set(key,record);return record}
+function opaqueBaseLayerFor(w,M){
+ const material=M?.material;if(material?.type!=='layered'||!Array.isArray(material.layers)||material.layers.length!==2)return false;
+ const base=material.layers.find(layer=>layer.index===0);if(!base?.textureOffset)return false;
+ const resource=modelMaterialResourcesOf(w).get(base.textureOffset);
+ const offsets=resource?.valid&&resource.type==='animated'?resource.frameOffsets:[base.textureOffset];
+ return offsets.length>0&&offsets.every(offset=>{const record=modelTextureOf(w,offset);return !!record?.image&&!record.image.alpha});
+}
+function surfaceOverrideFor(w,M){
+ const rows=getProject()?.surfaces?.[w]?.ops;
+ return Array.isArray(rows)?rows.find(row=>Number(row?.part)===M.poff)||null:null;
+}
 function makeModelMaterials(w,M){
+ const surface=surfaceOverrideFor(w,M);
+ const savedPreviewBlend=LCS_PREVIEW_BLEND_OPTIONS.includes(surface?.previewBlend)?surface.previewBlend:'auto';
+ const automaticBlendHint=lcsPreviewBlendHint(w,M);
+ const previewBlend=savedPreviewBlend!=='auto'?savedPreviewBlend:(automaticBlendHint?.operation||'auto');
+ const partOpacity=surface&&Number.isFinite(Number(surface.opacity))?Math.max(0,Math.min(1,Number(surface.opacity))):Math.max(0,Math.min(1,Number.isFinite(M.partOpacity)?M.partOpacity:1));
+ // The native draw list affects submission/order, but a full-alpha part can
+ // still render visually opaque even when stored in the translucent list.
+ const queueTransparent=M.modelRenderQueue==='translucent'&&partOpacity<.999;
  const resources=modelMaterialResourcesOf(w),specs=resolveModelMaterialPasses(M.materialOffset,resources,M.texOffset),prepared=[];
  for(const spec of specs){
   const frames=spec.frameOffsets.map(offset=>({offset,record:modelTextureOf(w,offset)})).filter(x=>x.record);
   if(!frames.length)continue;
   const layer=spec.layer||null,independent=!!layer,maps=new Map(),frameOffsets=frames.map(x=>x.offset);
   const getMap=offset=>{if(maps.has(offset))return maps.get(offset);const record=modelTextureOf(w,offset);if(!record)return null;const map=independent?record.texture.clone():record.texture;map.wrapS=map.wrapT=THREE.RepeatWrapping;if(independent){map.center.set(.5,.5);map.offset.set(0,0);map.rotation=0}maps.set(offset,map);return map};
-  const first=frames[0],firstMap=getMap(first.offset),rgba=(Array.isArray(layer?.color)?layer.color:[1,1,1,1]).map(v=>Number.isFinite(v)?v:1),opacity=Math.max(0,Math.min(1,rgba[3]));
-  const alpha={...alphaProps(first.record.image)},layerCount=specs.length,layerIndex=prepared.length,forceTransparent=layerCount>1||opacity<.999;
-  if(forceTransparent)alpha.transparent=true;if(layerCount>1&&layerIndex>0)alpha.depthWrite=false;
+  const first=frames[0],firstMap=getMap(first.offset),rgba=(Array.isArray(layer?.color)?layer.color:[1,1,1,1]).map(v=>Number.isFinite(v)?v:1),opacity=Math.max(0,Math.min(1,rgba[3]*partOpacity));
+  const layerCount=specs.length,layerIndex=prepared.length,sourceLayerIndex=Number.isInteger(layer?.index)?layer.index:null;
+  const layerHint=sourceLayerIndex==null?null:automaticBlendHint?.layerOperations?.[sourceLayerIndex];
+  const softOverlayHint=sourceLayerIndex===1&&layer?modelMaterialLcsSoftAlphaOverlayHint(M,layer,first.record.image,opaqueBaseLayerFor(w,M)):null;
+  const passBlend=savedPreviewBlend!=='auto'?savedPreviewBlend:(automaticBlendHint?.operation||layerHint?.operation||softOverlayHint?.operation||'auto');
+  const alpha=modelMaterialPreviewBlendProperties(THREE,passBlend,alphaProps(first.record.image));
+  const forceTransparent=passBlend!=='opaque'&&(opacity<.999||queueTransparent||(layerIndex>0&&passBlend==='auto'));
+  if(forceTransparent)alpha.transparent=true;
+  if(layerIndex>0)alpha.depthWrite=false;
   const material=new THREE.MeshBasicMaterial({map:firstMap,color:new THREE.Color(rgba[0],rgba[1],rgba[2]),opacity,side:THREE.DoubleSide,vertexColors:!!M.color,...alpha,polygonOffset:true,polygonOffsetFactor:layerCount>1?-layerIndex:1,polygonOffsetUnits:layerCount>1?-layerIndex:1});
-  const pass={...spec,frameOffsets};material.userData={modelMaterialPreview:true,w,pass,maps,getMap,frameIndex:0,previewStart:performance.now(),layer,layerIndex,layerCount,forceTransparent,opacity,hasUvMotion:!!layer&&modelMaterialPassIsDynamic({...pass,frameOffsets:[]})};
+  const pass={...spec,frameOffsets};material.userData={modelMaterialPreview:true,w,pass,maps,getMap,frameIndex:0,previewStart:performance.now(),layer,layerIndex,layerCount,forceTransparent,opacity,previewBlendOperation:passBlend,previewBlendStatus:savedPreviewBlend!=='auto'?'manual':layerHint?.status||softOverlayHint?.status||automaticBlendHint?.status||'unknown',previewBlendEvidence:layerHint?.evidence||softOverlayHint?.evidence||automaticBlendHint?.evidence||'',hasUvMotion:!!layer&&modelMaterialPassIsDynamic({...pass,frameOffsets:[]})};
   prepared.push(material);
  }
  if(prepared.length)return prepared;
- const fallback=M.tex?texOf(M.tex):null;return[new THREE.MeshBasicMaterial({map:fallback,color:fallback?0xffffff:0xb0b8d0,side:THREE.DoubleSide,vertexColors:!!M.color,...alphaProps(M.tex)})];
+ const fallback=M.tex?texOf(M.tex):null,opacity=partOpacity,alpha=modelMaterialPreviewBlendProperties(THREE,previewBlend,alphaProps(M.tex));
+ if(previewBlend!=='opaque'&&(opacity<.999||queueTransparent))alpha.transparent=true;
+ const material=new THREE.MeshBasicMaterial({map:fallback,color:fallback?0xffffff:0xb0b8d0,opacity,side:THREE.DoubleSide,vertexColors:!!M.color,...alpha});
+ material.userData={modelMaterialPreview:true,w,previewBlendOperation:previewBlend,previewBlendStatus:savedPreviewBlend!=='auto'?'manual':automaticBlendHint?.status||'unknown',previewBlendEvidence:automaticBlendHint?.evidence||'',opacity,forceTransparent:previewBlend!=='opaque'&&(opacity<.999||queueTransparent)};
+ return[material];
 }
 const geoOf=(w,m,p)=>{const k=w+'|'+m+'|'+(p??'');if(GC[k])return GC[k];const M=modelsOf(w).find(x=>p!=null?x.poff===p:x.off===m);if(!M)return null;const g=new THREE.BufferGeometry();
  g.setAttribute('position',new THREE.BufferAttribute(M.pos,3));if(M.nrm)g.setAttribute('normal',new THREE.BufferAttribute(M.nrm,3));g.setAttribute('uv',new THREE.BufferAttribute(M.uv,2));if(M.color)g.setAttribute('color',new THREE.BufferAttribute(M.color,4,true));g.setIndex(new THREE.BufferAttribute(M.idx,1));if(!M.nrm)g.computeVertexNormals();g.computeBoundingBox();g.computeBoundingSphere();
  const materials=makeModelMaterials(w,M);return GC[k]={g,M,materials,mat:materials[0]}};
 function cloneModelMaterial(source){const clone=source.clone(),meta=source.userData||{},dynamic=modelMaterialPassIsDynamic(meta.pass);if(dynamic&&typeof meta.getMap==='function')clone.map=meta.getMap(meta.pass?.frameOffsets?.[0]);clone.userData={...meta,maps:meta.maps,getMap:meta.getMap,modelDynamicClone:true};return clone}
 function updateModelMaterialPreviews(now){const previewVisible=typeof mp!=='undefined'&&mp.style.display!=='none',active=new Set(modelOverlayDynamicMaterials);if(previewVisible)for(const material of modelPreviewDynamicMaterials)active.add(material);let previewChanged=false,overlayChanged=false;for(const material of active){const u=material?.userData;if(!u?.pass)continue;const elapsed=Math.max(0,now-u.previewStart),state=modelMaterialPassState(u.pass,elapsed);let changed=false;
-  if((u.pass.frameOffsets||[]).length>1&&state.frameIndex!==u.frameIndex){u.frameIndex=state.frameIndex;const record=modelTextureOf(u.w,state.textureOffset),map=u.getMap(state.textureOffset);material.map=map;const alpha={...alphaProps(record?.image||null)};if(u.forceTransparent)alpha.transparent=true;if(u.layerCount>1&&u.layerIndex>0)alpha.depthWrite=false;Object.assign(material,alpha);material.opacity=u.opacity;material.needsUpdate=true;changed=true}
+  if((u.pass.frameOffsets||[]).length>1&&state.frameIndex!==u.frameIndex){u.frameIndex=state.frameIndex;const record=modelTextureOf(u.w,state.textureOffset),map=u.getMap(state.textureOffset);material.map=map;const alpha=modelMaterialPreviewBlendProperties(THREE,u.previewBlendOperation,alphaProps(record?.image||null));if(u.forceTransparent)alpha.transparent=true;if(u.layerCount>1&&u.layerIndex>0)alpha.depthWrite=false;Object.assign(material,alpha);material.opacity=u.opacity;material.needsUpdate=true;changed=true}
   if(u.layer&&u.hasUvMotion){const uv=state.uvOffset,maps=[...u.maps.values()].filter(Boolean),uvChanged=maps.some(map=>Math.abs(map.offset.x-uv[0])>1e-7||Math.abs(map.offset.y-uv[1])>1e-7||Math.abs(map.rotation-state.rotation)>1e-7);if(uvChanged){for(const map of maps){map.offset.set(uv[0],uv[1]);map.center.set(.5,.5);map.rotation=state.rotation}changed=true}}
   if(changed){if(previewVisible&&modelPreviewDynamicMaterials.has(material))previewChanged=true;if(modelOverlayDynamicMaterials.has(material))overlayChanged=true}
  }
@@ -497,7 +527,13 @@ function preview(){skyPreviewState=null;Viewer.$('md_sky_back').disabled=true;if
  const group=focusedGroup||L.modelGroupById?.get(M.modelGroup)||L.modelGroups?.find(g=>g.id===M.modelGroup),desc=(group?.descriptor??M.modelDescriptor)!=null?' · descriptor 0x'+(group?.descriptor??M.modelDescriptor).toString(16):'',roots=group?.rootDetails?.length?' · roots: '+group.rootDetails.map(r=>'+'+r.offset.toString(16)+'→#'+L.findIndex(x=>x.poff===r.part)+' '+r.role).join('; '):'';
  const classes=(group?.classes?.length||M.modelClasses?.length)?' · class: '+(group?.classes||M.modelClasses).join(', '):'',entryClasses=group?.entryClasses?.length?' · entry setter: '+group.entryClasses.join(', '):'',handlerClasses=group?.handlerClasses?.length?' · handler-only setter: '+group.handlerClasses.join(', '):'';
  const span=(mx[0]-mn[0]).toFixed(1)+' × '+(mx[1]-mn[1]).toFixed(1)+' × '+(mx[2]-mn[2]).toFixed(1);
- let detail='parts: '+partList+desc+roots+classes+entryClasses+handlerClasses;if(M.modelMembershipConflict)detail+=' · WARNING: multiple script model descriptors claim this part';if(M.modelAlsoIn?.length)detail+=' · retained alternate memberships: '+M.modelAlsoIn.map(id=>L.modelGroupById?.get(id)?.displayName||id).join(', ');
+ let detail='parts: '+partList+desc+roots+classes+entryClasses+handlerClasses;
+ const selectedSurface=surfaceOverrideFor(w,M),selectedManualBlend=LCS_PREVIEW_BLEND_OPTIONS.includes(selectedSurface?.previewBlend)&&selectedSurface.previewBlend!=='auto'?selectedSurface.previewBlend:null,selectedBlendHint=lcsPreviewBlendHint(w,M);
+ if(selectedManualBlend)detail+=' · blend preview: manual '+selectedManualBlend;
+ else if(selectedBlendHint?.operation)detail+=' · blend preview: '+selectedBlendHint.operation+' ('+(selectedBlendHint.status==='runtime-derived'?'known runtime renderer rule':selectedBlendHint.status==='structural-effect-part'?'native part/material effect evidence':selectedBlendHint.status==='structural-effect-group'?'native effect-group evidence':selectedBlendHint.status==='stable'?'stable script inference':selectedBlendHint.status==='user-designated'?'user-designated':'automatic evidence')+')';
+ else if(selectedBlendHint?.status==='runtime-dependent')detail+=' · blend preview: runtime-dependent — '+selectedBlendHint.evidence;
+ else detail+=' · blend preview: Auto (native part/material and texture-alpha fallback)';
+ if(M.modelMembershipConflict)detail+=' · WARNING: multiple script model descriptors claim this part';if(M.modelAlsoIn?.length)detail+=' · retained alternate memberships: '+M.modelAlsoIn.map(id=>L.modelGroupById?.get(id)?.displayName||id).join(', ');
  if(M.modelReviewNote)detail+=' · '+M.modelReviewNote;if(M.modelCandidateGroups?.length)detail+=' · oversized/unverified descriptor candidates: '+M.modelCandidateGroups.map(id=>{const g=L.modelGroupById?.get(id);return(g?.name||id)+(g?.descriptor!=null?' @0x'+g.descriptor.toString(16):'')}).join(', ');
  if(debugProxy)detail+=' · expected debug-cube proxy only; raw part #0 currently parses as three narrow planes. Overlay/copy actions are disabled while this proxy is shown.';
  Viewer.$('md_i').textContent=label+' · '+verts+' verts · '+tris+' tris · '+span+' · textures: '+(texSet.size?[...texSet].join(', '):'none')+' · '+detail;pv()}

@@ -1,4 +1,4 @@
-import { analyseStrats, siWad } from './vol-core.js?v=step216-bundle-textures-1024';
+import { analyseStrats, siWad } from './vol-core.js?v=step283-d3d-stage-alpha-preview';
 
 // Prefab library, dependency checks, linked-child copying and cross-level moves.
 // Compare class dependency fingerprints and shared code-block membership rather

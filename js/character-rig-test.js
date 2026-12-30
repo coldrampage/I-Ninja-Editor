@@ -1,6 +1,6 @@
 // Read-only character rig, skin and bind-pose analysis.
 // This deliberately does not patch global player resources or write game data.
-import { fixups, analyseStrats, alphaProps } from './vol-core.js?v=step216-bundle-textures-1024';
+import { fixups, analyseStrats, alphaProps } from './vol-core.js?v=step283-d3d-stage-alpha-preview';
 import { NINJA_PLAYER_RIG_TEMPLATE } from './player-rig-template.js?v=step216-bundle-textures-1024';
 
 const TWIKKI = Object.freeze({ skeleton: 0x1ad4e0, modelEx: 0x262c90, modelDescriptor: 0x203d40, jointTable: 0x203da0, skin: 0x203da0 });

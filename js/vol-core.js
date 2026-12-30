@@ -60,7 +60,10 @@ function setTexMode(w,off,mode){let m=TEXMODE.get(w);if(!m)TEXMODE.set(w,m=new M
 function clearTexModes(w){TEXMODE.delete(w)}
 function parseTga(A,t){const img=parseTgaBase(A,t);const mode=img&&A.wadName&&TEXMODE.has(A.wadName)&&TEXMODE.get(A.wadName).get(t);if(!mode)return img;
  const r={...img,mode};if(mode==='keyblack'){const o=new Uint8Array(img.rgba);for(let i=0;i<o.length;i+=4)o[i+3]=Math.max(o[i],o[i+1],o[i+2])<24?0:255;r.rgba=o;r.alpha=true;r.soft=false}return r}
-function parseTgaBase(A,t){const ov=A.wadName&&TEXOV.get(A.wadName);if(ov&&ov.has(t))return ov.get(t);// pixel data is reached through the texture's own data pointer (+0x10); in original levels it equals t+0x20, but copied textures keep their data elsewhere
+// Parse the source texture without project preview overrides or the editor-only display selector.
+// Used to determine the default alpha behaviour that a replacement should inherit.
+function parseTgaOriginal(A,t){return parseTgaBase(A,t,true)}
+function parseTgaBase(A,t,ignoreOverride=false){const ov=!ignoreOverride&&A.wadName&&TEXOV.get(A.wadName);if(ov&&ov.has(t))return ov.get(t);// pixel data is reached through the texture's own data pointer (+0x10); in original levels it equals t+0x20, but copied textures keep their data elsewhere
  const dp=t+16+4<=A.length?(A[t+16]|A[t+17]<<8|A[t+18]<<16|A[t+19]<<24)>>>0:0,o=(dp>=0x400&&dp+18<=A.length)?dp:t+0x20;if(o+18>A.length)return null;
  const idl=A[o],cmt=A[o+1],typ=A[o+2],first=A[o+3]|A[o+4]<<8,clen=A[o+5]|A[o+6]<<8,cb=A[o+7],
   w=A[o+12]|A[o+13]<<8,h=A[o+14]|A[o+15]<<8,bpp=A[o+16],desc=A[o+17];
@@ -78,14 +81,36 @@ function parseTgaBase(A,t){const ov=A.wadName&&TEXOV.get(A.wadName);if(ov&&ov.ha
    out[q]=A[s+2];out[q+1]=A[s+1];out[q+2]=A[s];out[q+3]=px==4?A[s+3]:255;const a=out[q+3];if(a<mn)mn=a;if(a>mx)mx=a}}}
  else return null;
  if(mx==0){for(let i=3;i<out.length;i+=4)out[i]=255;mn=255}
- // Alpha kind, from the texture's own alpha channel: a mostly 0/255 mask (leaves, fences) is drawn as a cutout, a texture with many in-between
- // values (glass, shadows, glows) is drawn translucent. The part/material data has no stored cutout-vs-blend setting that has been found.
- let soft=false;if(mn<255){let np=0;for(let i=3;i<out.length;i+=4){const a=out[i];if(a!==0&&a!==255)np++}soft=np>=out.length/4*0.25}
+ // Alpha kind is inferred from the texture's own pixel alpha. Broad smooth gradients are blended; mostly binary silhouettes with a thin anti-aliased edge remain cutouts. The part/material data has no stored cutout-vs-blend setting that has been found.
+ let soft=false;if(mn<255){
+  let np=0;const levels=new Uint8Array(256),mid=new Uint8Array(w*h);
+  for(let i=0,p=3;i<mid.length;i++,p+=4){const a=out[p];if(a!==0&&a!==255){np++;mid[i]=1;levels[a]=1}}
+  let nLevels=0;for(let a=1;a<255;a++)nLevels+=levels[a];
+  const ratio=np/(w*h);
+  /* Keep mostly binary masks with a thin anti-aliased edge on alpha-test, but
+     recognise real smooth gradients whose intermediate pixels occupy broad
+     neighbourhoods (computer-screen shine is sparse by count but spatially dense). */
+  if(ratio>=0.25)soft=true;
+  else if(ratio>=0.05&&nLevels>=8){let denseMid=0;
+   for(let y=0;y<h;y++)for(let x=0;x<w;x++){const i=y*w+x;if(!mid[i])continue;let neighbours=0;
+    for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){if(!dx&&!dy)continue;const nx=x+dx,ny=y+dy;if(nx>=0&&nx<w&&ny>=0&&ny<h&&mid[ny*w+nx])neighbours++}
+    if(neighbours>=6)denseMid++}
+   soft=denseMid/np>=0.5
+  }
+ }
  return{w,h,rgba:out,alpha:mn<255,soft}}
 // three.js material settings for a decoded texture's alpha (see parseTga)
+function inferTextureAlphaMode(img){return !img||!img.alpha?'OPAQUE':img.soft?'BLEND':'MASK'}
 function alphaProps(img){const OP={transparent:false,depthWrite:true,alphaTest:0,blending:1},CUT={transparent:false,depthWrite:true,alphaTest:0.5,blending:1},TR={transparent:true,depthWrite:false,alphaTest:0.01,blending:1};
- if(!img)return OP;switch(img.mode){case'opaque':return OP;case'blend':return TR;case'cutout':case'keyblack':return CUT;case'additive':return{transparent:true,depthWrite:false,alphaTest:0,blending:2}}
- return!img.alpha?OP:img.soft?TR:CUT}
+ if(!img)return OP;let props;
+ // The old Display as selector is an explicit editor-only override and remains
+ // higher priority than the replacement-specific choice.
+ switch(img.mode){case'opaque':props=OP;break;case'blend':props=TR;break;case'cutout':case'keyblack':props=CUT;break;case'additive':props={transparent:true,depthWrite:false,alphaTest:0,blending:2};break;default:{
+  switch(img.replacementAlphaMode){case'OPAQUE':props=OP;break;case'MASK':props=CUT;break;case'BLEND':props={transparent:true,depthWrite:false,alphaTest:0,blending:1};break;default:props=!img.alpha?OP:img.soft?TR:CUT}
+ }}
+ const opacity=Number.isFinite(+img.replacementOpacity)?Math.max(0,Math.min(1,+img.replacementOpacity)):1;
+ if(opacity<0.999)props={...props,transparent:true,depthWrite:false};
+ return props}
 // Parse the resource wrappers without flattening them to their first texture.
 // Unknown layer words are retained verbatim so later editor work can round-trip them safely.
 function parseMaterialResources(A,B){
@@ -140,16 +165,83 @@ function parseLcm(A,B){const imp=fixups(B),vbl=imp[0x80000023];if(!vbl||!vbl.len
  const tailAt=(o,V)=>{if(o<0||o+24>A.length)return null;const a=rd(o+16),b=rd(o+20),nI=rd(o-8);
   if(rd(o-20)!==1||rd(o-16)!==5||rd(o+12)!==0||!nI||a>=V.nv||b+nI+2>V.ni||V.I[b]!==a)return null;
   if(![fl(o),fl(o+4),fl(o+8)].every(x=>isFinite(x)&&Math.abs(x)<1e5))return null;return{a,b,nI}};
+ const readNativeStatePairs=p=>{
+  // LCM +0x1C is a PAIR count; +0x20 points to that many {state,value}
+  // DWORD pairs (8 bytes each). The texture-stage count is a separate field
+  // at +0x24 and must never be used to size this array.
+  const stateCount=rd(p+0x1c),stateOffset=rd(p+0x20);
+  if(!stateCount)return [];
+  if(!stateOffset||!imp.rel.has(p+0x20)||stateCount>4096||stateOffset+stateCount*8>A.length)return null;
+  const rows=[];
+  for(let i=0;i<stateCount;i++)rows.push([rd(stateOffset+i*8),rd(stateOffset+i*8+4)]);
+  return rows;
+ };
+ const readNativeTriples=(p,countAt,pointerAt)=>{
+  const count=rd(p+countAt),offset=rd(p+pointerAt);
+  if(!count)return [];
+  if(!offset||!imp.rel.has(p+pointerAt)||count>4096||offset+count*12>A.length)return null;
+  const rows=[];
+  for(let i=0;i<count;i++){const at=offset+i*12;rows.push([rd(at),rd(at+4),rd(at+8)])}
+  return rows;
+ };
+ const readNativeBlendState=renderStates=>{
+  if(!Array.isArray(renderStates))return null;
+  const values=new Map();
+  for(const [id,value] of renderStates){if(!values.has(id))values.set(id,[]);values.get(id).push(value)}
+  const one=id=>values.get(id)?.length===1?values.get(id)[0]:null;
+  const src=one(0x13),dst=one(0x14),op=one(0xab),zwrite=one(0x0e),alphaBlendEnable=one(0x1b);
+  // ALPHABLENDENABLE=0 is complete evidence even when the blend factors and
+  // operation are omitted because the device's factors are irrelevant.
+  if(alphaBlendEnable===0)return{src,dst,op,zwrite,alphaBlendEnable};
+  if(src==null||dst==null||op==null)return null;
+  return{src,dst,op,zwrite,alphaBlendEnable};
+ };
  const ps=(imp[0x80000020]||[]).slice().sort((x,y)=>x-y);let tris=0,missed=0;
  ps.forEach((p,k)=>{const end=k+1<ps.length?ps[k+1]:p+0x400,V=VB.get(rd(p+12));if(!V){missed++;return}
   let t=tailAt(end-44,V);for(let o=p+0x40;!t&&o<Math.min(end-20,p+0x200);o+=4)t=tailAt(o,V);
   if(!t){missed++;return}
-  V.cov=(V.cov||0)+t.nI+2;const materialOffset=rd(p+16),tk=res(materialOffset),key=materialOffset||0;let g=V.groups.get(key);if(!g){g={tex:tk,materialOffset,material:materialByOffset.get(materialOffset)||null,idx:[]};V.groups.set(key,g)}const I=V.I,ix=g.idx;
+  V.cov=(V.cov||0)+t.nI+2;
+  const materialOffset=rd(p+16),tk=res(materialOffset),renderStates=readNativeStatePairs(p),nativeTextureStageStates=readNativeTriples(p,0x24,0x28),nativeSamplerStates=readNativeTriples(p,0x2c,0x30),nativeBlendState=readNativeBlendState(renderStates);
+  // These are three independent native arrays: render-state pairs, texture-
+  // stage-state triples and sampler-state triples. Preserve all of them in the
+  // preview grouping key so parts sharing a material cannot lose their state.
+  const stateKey=JSON.stringify([renderStates,nativeTextureStageStates,nativeSamplerStates]);
+  const key=(materialOffset||0)+'|'+stateKey;let g=V.groups.get(key);
+  if(!g){g={tex:tk,materialOffset,material:materialByOffset.get(materialOffset)||null,nativeBlendState,nativeRenderStates:renderStates,nativeTextureStageStates,nativeSamplerStates,partOffsets:[],idx:[]};V.groups.set(key,g)}
+  if(!g.partOffsets.includes(p))g.partOffsets.push(p);
+  const I=V.I,ix=g.idx;
   for(let j=0;j<t.nI;j++){const i0=I[t.b+j],i1=I[t.b+j+1],i2=I[t.b+j+2];if(i0==i1||i1==i2||i0==i2)continue;
    if(j&1)ix.push(i1,i0,i2);else ix.push(i0,i1,i2);tris++}});
+ // Some draw parts omit individual texture-stage or sampler triples because
+ // the layered material's state is established by another use. Resolve each
+ // (stage,sampler, state-id) independently, and inherit only unanimous values
+ // from draw parts sharing the exact same material resource. A conflict or an
+ // invalid local pointer/count remains unresolved; never pick the first value.
+ const allGroups=[...VB.values()].flatMap(V=>[...V.groups.values()]);
+ const resolveEffectiveTriples=(nativeKey,effectiveKey,sourceKey)=>{
+  const byMaterial=new Map();
+  for(const g of allGroups){
+   if(!g.materialOffset||!Array.isArray(g[nativeKey]))continue;
+   for(const [slot,state,value] of g[nativeKey]){
+    let byState=byMaterial.get(g.materialOffset);if(!byState)byMaterial.set(g.materialOffset,byState=new Map());
+    const key=slot+':'+state;let values=byState.get(key);if(!values)byState.set(key,values=new Set());values.add(value);
+   }
+  }
+  for(const g of allGroups){
+   const local=Array.isArray(g[nativeKey])?g[nativeKey]:[],localValues=new Map(),effective=new Map();
+   for(const [slot,state,value] of local){const key=slot+':'+state;let values=localValues.get(key);if(!values)localValues.set(key,values=new Set());values.add(value)}
+   for(const [key,values] of localValues)if(values.size===1)effective.set(key,values.values().next().value);
+   const consensus=Array.isArray(g[nativeKey])?byMaterial.get(g.materialOffset):null;let inherited=0;
+   if(consensus)for(const [key,values] of consensus)if(!localValues.has(key)&&values.size===1){effective.set(key,values.values().next().value);inherited++}
+   g[effectiveKey]=[...effective].map(([key,value])=>{const [slot,state]=key.split(':').map(Number);return[slot,state,value]});
+   g[sourceKey]=!Array.isArray(g[nativeKey])?'invalid':localValues.size?'draw-part':inherited?'material-consensus':'native-default';
+  }
+ };
+ resolveEffectiveTriples('nativeTextureStageStates','effectiveTextureStageStates','textureStageStateSource');
+ resolveEffectiveTriples('nativeSamplerStates','effectiveSamplerStates','samplerStateSource');
  const bufs=[],texs={};
  for(const V of VB.values()){const gl=[];
-  for(const g of V.groups.values()){const tk=g.tex;gl.push({tex:tk,materialOffset:g.materialOffset,material:g.material,idx:V.nv<65536?Uint16Array.from(g.idx):Uint32Array.from(g.idx)});if(tk)getTexture(tk)}
+  for(const g of V.groups.values()){const tk=g.tex;gl.push({tex:tk,materialOffset:g.materialOffset,material:g.material,nativeBlendState:g.nativeBlendState,nativeRenderStates:g.nativeRenderStates,nativeTextureStageStates:g.nativeTextureStageStates,nativeSamplerStates:g.nativeSamplerStates,effectiveTextureStageStates:g.effectiveTextureStageStates,textureStageStateSource:g.textureStageStateSource,effectiveSamplerStates:g.effectiveSamplerStates,samplerStateSource:g.samplerStateSource,partOffsets:g.partOffsets,idx:V.nv<65536?Uint16Array.from(g.idx):Uint32Array.from(g.idx)});if(tk)getTexture(tk)}
   bufs.push({nv:V.nv,pos:V.pos,col:V.col,col4:V.col4,al:V.al,uv:V.uv,groups:gl})}
  let cov=0,tot=0;for(const V of VB.values()){cov+=V.cov||0;tot+=V.ni}
  // Decode texture objects lazily so animation frames and secondary material layers can be
@@ -193,7 +285,7 @@ const SI_OPS={"0":["add","rrr",1],"40":["add","rri8",1],"80":["add","rri32",2],"
 const SI_PROP={8:'Pos',9:'PosX',10:'PosY',11:'PosZ',12:'Rot',13:'RotX',14:'RotY',15:'RotZ',17:'RotYSigned',31:'Scale',36:'Flags',38:'CurAnim',44:'TypeMask',46:'Unk294',47:'Unk298',51:'DeltaTime',52:'PathNode',54:'NodeNext',55:'NodePrev',58:'NodePos',71:'GroundHeight',72:'OnGround',75:'GroundMaterial',90:'WallHit',133:'GameFlags',140:'Collider',141:'LastSpawned',142:'Parent',143:'Strat248',144:'Player',145:'Camera',146:'Self',147:'EventArg0',148:'EventSender',171:'EventArg1',173:'GameFlags',174:'CollisionMask'};
 for(let k=0;k<8;k++)SI_PROP[k]='NodeParam'+k;
 const siProp=i=>SI_PROP[i]!==undefined?SI_PROP[i]:'prop'+i;
-const SI_ARGN={Save_SetFlag:['flag','on'],Save_GetFlag:['flag'],Save_SetVar:['var','value'],Save_AddVar:['var','delta'],Save_GetVar:['var'],Strat_SendEvent:['target','msg'],Strat_SendEventArg:['target','msg','arg'],Strat_SendEventArg2:['target','msg','arg','arg2'],Strat_Spawn:['class'],Strat_BroadcastMask:['mask','msg','arg'],Strat_BroadcastMask0:['mask','msg'],Strat_BroadcastName:['class','msg'],Wad_Stream:['wad','name'],Wad_Start:['wad'],Wad_Stop:['wad'],Wad_Remove:['wad'],Wad_StreamStrats:['wad','n'],Wad_StreamNumbered:['area','n'],Sound_Play:['sound'],Sound_PlayVol:['sound','vol'],Sound_Stop:['sound'],Text_Show:['text'],Volume_ContainsStrat:['strat'],Strat_IsClass:['strat','class'],Strat_FindByName:['class'],Strat_EnableEvent:['slot'],Camera_SetMode:['mode'],Camera_BlendTo:['camera'],Camera_SetFade:['r','g','b','a'],Anim_Play:['anim'],Anim_Loop:['anim'],Strat_SetScale:['scale']};
+const SI_ARGN={Model_SetMaterialAlpha:['material name','material layer','surface opacity'],Strat_SetAlpha:['object opacity'],Save_SetFlag:['flag','on'],Save_GetFlag:['flag'],Save_SetVar:['var','value'],Save_AddVar:['var','delta'],Save_GetVar:['var'],Strat_SendEvent:['target','msg'],Strat_SendEventArg:['target','msg','arg'],Strat_SendEventArg2:['target','msg','arg','arg2'],Strat_Spawn:['class'],Strat_BroadcastMask:['mask','msg','arg'],Strat_BroadcastMask0:['mask','msg'],Strat_BroadcastName:['class','msg'],Wad_Stream:['wad','name'],Wad_Start:['wad'],Wad_Stop:['wad'],Wad_Remove:['wad'],Wad_StreamStrats:['wad','n'],Wad_StreamNumbered:['area','n'],Sound_Play:['sound'],Sound_PlayVol:['sound','vol'],Sound_Stop:['sound'],Text_Show:['text'],Volume_ContainsStrat:['strat'],Strat_IsClass:['strat','class'],Strat_FindByName:['class'],Strat_EnableEvent:['slot'],Camera_SetMode:['mode'],Camera_BlendTo:['camera'],Camera_SetFade:['r','g','b','a'],Anim_Play:['anim'],Anim_Loop:['anim'],Strat_SetScale:['scale']};
 const swa=(n,a)=>a.some(p=>n.startsWith(p));
 const SI_SKIP=['Debug_','Math_','Rand_','Nop','Mem_','Color_','String_'];
 const SI_L0=['Wad_','Strat_Spawn','Strat_SendEvent','Strat_Broadcast','Strat_Die','Save_Set','Save_Add','Save_StoreSlot','Save_LoadSlot','Save_Backup','Save_Restore','Save_Reset','Camera_BlendTo','Camera_SetMode','Camera_Create','Camera_Release','Text_Show','Text_Open','Text_Close','Sound_Play','Sound_Stop','Effect_Create','Game_','Strat_Enable','Strat_Find','Anim_Play','Anim_Loop','Strat_Teleport','Strat_Clear','Strat_Set','Screen_','Fog_','Pad_','Memcard_','Render_','StratMgr_'];
@@ -348,7 +440,7 @@ class SiAn{
     // the exact instruction that produced a native-call parameter. Values
     // derived through arithmetic or supplied by initial registers remain
     // deliberately non-editable here.
-    if(!nm.startsWith('Debug_')&&!nm.startsWith('Nop'))facts.calls.push({native:nm,call:i.off,scope,className:this.modelClass,args:args.map((v,j)=>{const type=j<types.length?types[j]:null;let value=v?v[1]:null;if(v&&type==='f'&&v[0]==='i')value=siFB(v[1]);return{index:j,name:(SI_ARGN[nm]||[])[j]||('arg'+j),type,valueKind:v?v[0]:null,value,source:v&&v[2]?{...v[2]}:null}})});
+    if(!nm.startsWith('Debug_')&&!nm.startsWith('Nop'))facts.calls.push({native:nm,call:i.off,scope,className:this.modelClass,controlFlow:stack.filter(s=>s.kind==='if'||s.kind==='loop').map(s=>s.kind==='if'?{kind:'if',condition:s.condition||s.cond||null}:{kind:'loop',head:s.head}),args:args.map((v,j)=>{const type=j<types.length?types[j]:null;let value=v?v[1]:null;if(v&&type==='f'&&v[0]==='i')value=siFB(v[1]);return{index:j,name:(SI_ARGN[nm]||[])[j]||('arg'+j),type,valueKind:v?v[0]:null,value,source:v&&v[2]?{...v[2]}:null}})});
     if(nm==='Strat_SaveTransform')savedSpawnOffset=spawnOffset.slice();
     else if(nm==='Strat_RestoreTransform'&&savedSpawnOffset)spawnOffset=savedSpawnOffset.slice();
     else {const mm=nm.match(/^Strat_MoveLocal([XYZ])(Neg)?$/);if(mm&&args.length){const axis='XYZ'.indexOf(mm[1]),v=args[0],ty=types[0],n=v&&(v[0]==='f'?Number(v[1]):v[0]==='i'&&ty==='f'?siFB(v[1]):v[0]==='i'?Number(v[1]):NaN);if(Number.isFinite(n))spawnOffset[axis]+=(mm[2]?-1:1)*n}}
@@ -447,7 +539,7 @@ function bigbInfo(u8){const d=new DataView(u8.buffer,u8.byteOffset,u8.length);if
 // until the remaining classic scripts are converted in later steps.
 export {
   u32, parseVol, inflate, wadName, readWad, cstr, r2,
-  shapeAt, instances, fixups, parseTga, alphaProps, parseMaterialResources, setTexMode, clearTexModes, setTexOverride, clearTexOverrides, parseLcm, parseColl,
+  shapeAt, instances, fixups, parseTga, parseTgaOriginal, inferTextureAlphaMode, alphaProps, parseMaterialResources, setTexMode, clearTexModes, setTexOverride, clearTexOverrides, parseLcm, parseColl,
   mergeBB, bbox, xboxVerts, xboxInstances,
   SI_OPS, SI_CAT, SI_PROP, siProp, SI_ARGN, swa,
   SI_SKIP, SI_L0, SI_L1, SI_L2, siLevel, siParseArgs,

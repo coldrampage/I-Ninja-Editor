@@ -2,7 +2,7 @@ import { installTriggerEditor } from './trigger-editor.js?v=step16-cylinder-resi
 import { installPathEditor } from './path-editor.js?v=step216-bundle-textures-1024';
 import { decodeXboxAdpcm, encodeXboxAdpcm } from './audio-preview.js?v=step38-music-preview-replacement';
 import { IA } from './strat-assembler.js?v=step231-duplicate-class-null-fix';
-import { siWad } from './vol-core.js?v=step216-bundle-textures-1024';
+import { siWad } from './vol-core.js?v=step283-d3d-stage-alpha-preview';
 // Entity inspector, transforms, register editing, link reassignment and entity copy/paste.
 // All application state and cross-feature operations are injected by the coordinator.
 export function installEntityEditor({
@@ -766,7 +766,9 @@ export function installEntityEditor({
       if (decoded.errs.length) return arg.value;
       const index = decoded.ins.findIndex(ins => ins.off === source.off);
       if (index < 0) return arg.value;
-      const cloneToken = classClone && classClone.paramOverrides && classClone.paramOverrides[p + ':' + index];
+      const cloneToken = classClone && classClone.paramOverrides
+        ? classClone.paramOverrides[p + ':' + index]
+        : undefined;
       if (cloneToken !== undefined) return scriptValueFromLiteralToken(source, arg.type, cloneToken, arg.value);
       const saved = getProject().scripts && getProject().scripts[w] && getProject().scripts[w].blocks && getProject().scripts[w].blocks[scriptHex(p)];
       if (saved === undefined) return arg.value;
@@ -788,6 +790,13 @@ export function installEntityEditor({
     for (const call of calls) {
       const args = call.args || [], currentArgs = args.map(a => ({ ...a, value: scriptCurrentLiteralValue(w, a, valueCache, R.classClone) })), controls = [], modelKind = SCRIPT_MODEL_NATIVES[call.native];
       const used = new Set();
+      if (call.native === 'Model_SetMaterialAlpha') {
+        const materialName = currentArgs[0] && currentArgs[0].value != null ? currentArgs[0].value : 'unresolved material';
+        const layerIndex = currentArgs[1] && currentArgs[1].value != null ? currentArgs[1].value : '?';
+        controls.push('<div class=h>Runtime material-layer opacity · ' + scriptAttr(materialName) + ' · layer ' + scriptAttr(layerIndex) + '. This native targets the named material layer on instances of this script class; it does not edit shared texture pixels. Every draw part using that material layer on an instance may be affected.</div>');
+      } else if (call.native === 'Strat_SetAlpha') {
+        controls.push('<div class=h>Runtime object opacity (0–100%) · this sets the draw-context alpha used by LCM TFACTOR. It affects the object as a whole, including every part that inherits its runtime alpha.</div>');
+      }
       const directPointer = arg => arg && arg.valueKind === 'p' && arg.source && arg.source.kind === 'ri32' && arg.source.relocated && Number.isInteger(arg.value);
       if ((call.native === 'Color_PackRGB' || call.native === 'Strat_SetColor') && args.length >= 3 && currentArgs.slice(0, 3).every(a => a && a.valueKind === 'i' && scriptLiteralInfo(a.source, 'i', a.value))) {
         const rgb = currentArgs.slice(0, 3).map(a => scriptRgbByte(a.value));
@@ -842,9 +851,18 @@ export function installEntityEditor({
           controls.push('<div class=reglink><span class=h>' + label + '</span> <label><input type=checkbox data-script-param="' + key + '" data-script-param-kind="bool"' + (info.value ? ' checked' : '') + '> ' + (info.value ? 'true' : 'false') + '</label></div>');
         } else {
           const step = info.kind === 'int' ? '1' : (info.kind === 'angle' ? '0.1' : (arg.source.kind === 'rf8' ? '0.125' : '0.01'));
-          const compactRange = arg.source.kind === 'rf8' ? ' min="-16" max="15.875"' : '';
+          const compactRange = arg.source.kind === 'rf8' ? ' min="0" max="31.875"' : '';
           const shown = info.kind === 'angle' ? +info.value.toFixed(3) : (Number.isFinite(info.value) ? +info.value.toPrecision(7) : 0);
-          controls.push('<div class=reglink><span class=h>' + label + '</span> <input type=number data-script-param="' + key + '" data-script-param-kind="' + info.kind + '" value="' + shown + '" step="' + step + '"' + compactRange + ' style="width:105px"></div>');
+          const opacityArg = info.kind === 'float' && ((call.native === 'Strat_SetAlpha' && arg.index === 0) || (call.native === 'Model_SetMaterialAlpha' && arg.index === 2));
+          if (opacityArg) {
+            const objectOpacity = call.native === 'Strat_SetAlpha';
+            const opacityMax = objectOpacity ? (arg.source.kind === 'rf8' ? '31.875' : '100') : '1';
+            const opacityStep = arg.source.kind === 'rf8' ? '0.125' : (objectOpacity ? '1' : '0.01');
+            const shownPercent = objectOpacity ? shown : shown * 100;
+            controls.push('<div class=reglink><span class=h>' + label + '</span> <input type=range data-script-param="' + key + '" data-script-param-kind="opacity" min="0" max="' + opacityMax + '" step="' + opacityStep + '" value="' + shown + '" aria-label="' + label + ' 0 to 100 percent"> <span class=h>' + Math.round(shownPercent) + '%</span></div>');
+          } else {
+            controls.push('<div class=reglink><span class=h>' + label + '</span> <input type=number data-script-param="' + key + '" data-script-param-kind="' + info.kind + '" value="' + shown + '" step="' + step + '"' + compactRange + ' style="width:105px"></div>');
+          }
         }
         editableCount++;
       }
@@ -880,8 +898,8 @@ export function installEntityEditor({
     }
     if (source.kind === 'rf8') {
       const n = Number(value), raw = Math.round(n * 8);
-      if (!Number.isFinite(n) || Math.abs(raw - n * 8) > 1e-6 || raw < -128 || raw > 127) throw new Error('This float immediate must be a multiple of 0.125 between -16 and 15.875');
-      return String(raw / 8);
+      if (!Number.isFinite(n) || Math.abs(raw - n * 8) > 1e-6 || raw < 0 || raw > 255) throw new Error('This float immediate must be a multiple of 0.125 between 0 and 31.875');
+      const encoded = raw / 8; return Number.isInteger(encoded) ? encoded.toFixed(1) : String(encoded);
     }
     if (source.kind !== 'ri32') throw new Error('Unsupported literal instruction type');
     let raw;
@@ -992,9 +1010,11 @@ export function installEntityEditor({
           }
           pruneUnusedAudioAssets();
         }
-        const kind = uiKind === 'sound' ? 'pointer' : uiKind;
         const value = uiKind === 'bool' ? !!i.checked : Number(i.value);
-        const message = applyScriptParameterEdits(R, SI, [{ source: arg.source, type: arg.type, kind, value, call, argIndex }]);
+        const opacityMax = call.native === 'Strat_SetAlpha' ? (arg.source.kind === 'rf8' ? 31.875 : 100) : 1;
+        if (uiKind === 'opacity' && (!Number.isFinite(value) || value < 0 || value > opacityMax)) throw new Error('opacity must be between 0 and ' + opacityMax);
+        const editKind = uiKind === 'sound' ? 'pointer' : (uiKind === 'opacity' ? 'float' : uiKind);
+        const message = applyScriptParameterEdits(R, SI, [{ source: arg.source, type: arg.type, kind: editKind, value, call, argIndex }]);
         update(); if (Viewer.$('ed_sum')) Viewer.$('ed_sum').textContent = message + '. Save the project to keep it; Build patched .vol to apply it.';
       } catch (error) { if (Viewer.$('ed_sum')) Viewer.$('ed_sum').textContent = 'script parameter edit failed: ' + (error && error.message || error); }
     });
@@ -1447,7 +1467,6 @@ export function installEntityEditor({
           }
           pruneUnusedAudioAssets();
         }
-        const kind = uiKind === 'sound' ? 'pointer' : uiKind;
         const value = uiKind === 'bool' ? !!i.checked : Number(i.value);
         const message = applyScriptParameterEdits(R, SI, [{ source: arg.source, type: arg.type, kind, value, call, argIndex }]);
         update(); if (Viewer.$('ed_sum')) Viewer.$('ed_sum').textContent = message + '. Save the project to keep it; Build patched .vol to apply it.';

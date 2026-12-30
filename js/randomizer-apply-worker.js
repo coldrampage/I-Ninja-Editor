@@ -2,11 +2,11 @@
 // randomizers. The worker receives copies of the relevant VOL archives and a
 // snapshot of the target project records. The live project is only committed
 // by the main thread after this worker reports a complete result.
-import { readWad, instances, fixups, siWad } from './vol-core.js?v=step260-ranxblocker-model-r3';
-import { EC } from './editor-core.js?v=step260-ranxblocker-model-r3';
+import { readWad, instances, fixups, siWad } from './vol-core.js?v=step283-d3d-stage-alpha-preview';
+import { EC } from './editor-core.js?v=step283-d3d-stage-alpha-preview';
 import { installPrefabManager } from './prefabs.js?v=step264-kappa-destination-aware-safety';
-import { applyEnemyShuffleAsync } from './mission-randomizer.js?v=step266-guardian-level-shuffle';
-import { applyReplayObjectivePlanAsync } from './replay-objective-randomizer.js?v=step264-kappa-destination-aware-safety';
+import { applyEnemyShuffleAsync } from './mission-randomizer.js?v=step271-enemy-model-copy-cache-fix';
+import { applyReplayObjectivePlanAsync } from './replay-objective-randomizer.js?v=step271-enemy-model-copy-cache-fix';
 
 const vbase = value => String(value || '').replace(/\.(?:vol|avl)$/i, '').toLowerCase();
 const clone = value => value == null ? value : structuredClone(value);

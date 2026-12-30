@@ -1,7 +1,7 @@
 // Stage 1: import and preview Blender .inilevel interchange bundles.
 // This is deliberately a viewer/project feature; it does not write native LCM/VOL data.
 import {parseIninjaLevelBundle, bytesToBase64, base64ToBytes, editorPreviewUvs} from './custom-models.js?v=step216-bundle-textures-1024';
-import {parseTga, alphaProps, readWad, instances as parseLcsInstances} from './vol-core.js?v=step216-bundle-textures-1024';
+import {parseTga, alphaProps, readWad, instances as parseLcsInstances} from './vol-core.js?v=step283-d3d-stage-alpha-preview';
 import { preferredCleanDonorLcm } from './sky-environment-policy.js?v=step178-paired-sky-donor';
 
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));

@@ -1,9 +1,9 @@
 // Background scanner for the mission, enemy and replay-objective randomizers.
 // Only compressed LCS WAD slices and the small project-mod snapshot are sent to
 // this worker. The main UI keeps ownership of the original VOL ArrayBuffers.
-import { readWad, instances, analyseStrats } from './vol-core.js?v=step260-ranxblocker-model-r3';
-import { EC } from './editor-core.js?v=step260-ranxblocker-model-r3';
-import { scanMissionRandomizer, scanEnemyRandomizer } from './mission-randomizer.js?v=step266-guardian-level-shuffle';
+import { readWad, instances, analyseStrats } from './vol-core.js?v=step283-d3d-stage-alpha-preview';
+import { EC } from './editor-core.js?v=step283-d3d-stage-alpha-preview';
+import { scanMissionRandomizer, scanEnemyRandomizer } from './mission-randomizer.js?v=step271-enemy-model-copy-cache-fix';
 import { scanReplayObjectiveRandomizer } from './replay-objective-randomizer.js?v=step264-kappa-destination-aware-safety';
 
 function makeWorkerContext(input, report) {

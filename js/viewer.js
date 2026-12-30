@@ -2,8 +2,9 @@
 import {
   parseVol, wadName, readWad, instances, parseLcm, parseColl, alphaProps,
   mergeBB, bbox, xboxVerts, xboxInstances, analyseStrats, bigbInfo
-} from './vol-core.js?v=step216-bundle-textures-1024';
+} from './vol-core.js?v=step284-native-blend-screen-overlay';
 import { previewFrameIndex, previewUvOffset, previewUvRotation } from './material-preview.js?v=step233-uv-rotation-direction';
+import { modelMaterialNativeBlendProperties, modelMaterialHasNativeFramebufferBlend, modelMaterialTextureStagePlan, modelMaterialTextureStageBlendProperties, modelMaterialSamplerWrapping } from './model-material-preview.js?v=step284-native-blend-screen-overlay';
 
 const $=id=>document.getElementById(id),cv=$('gl'),lc=$('lbl'),lg=lc.getContext('2d');
 const renderer=new THREE.WebGLRenderer({canvas:cv,antialias:true}),scene=new THREE.Scene(),skyScene=new THREE.Scene(),defaultBackground=new THREE.Color(0x14161a);scene.background=defaultBackground;renderer.setClearColor(defaultBackground,1);
@@ -120,22 +121,24 @@ function buildLevel(L,lv){const g=new THREE.Group(),G=lv.geo;
    if(r.type==='animated')return{type:'animated',resource:r,frameOffsets:r.frameOffsets.filter(x=>textureOffsets.has(x))};
    if(r.type==='layered')return{type:'layered',resource:r};
    return{type:'texture',frameOffsets:textureOffsets.has(off)?[off]:[]}};
-  const addPass=(geo,source,layer,layerIndex,layerCount,groupId)=>{
+  const addPass=(geo,source,layer,layerIndex,layerCount,groupId,nativeBlendState=null,textureStageStates=[],samplerStates=[])=>{
    const frameOffsets=(source&&source.frameOffsets||[]).filter(off=>textureOffsets.has(off));
    const scroll=layer?{uMode:layer.uMode,vMode:layer.vMode,uVelocity:layer.uVelocity,vVelocity:layer.vVelocity,uFrequency:layer.uFrequency,vFrequency:layer.vFrequency,uOffset:layer.uOffset,vOffset:layer.vOffset,rotationVelocity:layer.rotationVelocity,rotationOffset:layer.rotationOffset}:null;
    const hasUvMotion=!!(scroll&&((scroll.uMode===0&&scroll.uVelocity)||(scroll.uMode===1||scroll.uMode===2)&&scroll.uVelocity&&scroll.uFrequency||(scroll.vMode===0&&scroll.vVelocity)||(scroll.vMode===1||scroll.vMode===2)&&scroll.vVelocity&&scroll.vFrequency||scroll.rotationVelocity));
    const independent=!!layer||!!(scroll&&(scroll.uVelocity||scroll.vVelocity||scroll.rotationVelocity)),maps=new Map();
    // Decode only the first frame now. Later animation frames become GPU textures on demand.
-   const getMap=off=>{if(!off||!textureOffsets.has(off))return null;if(maps.has(off))return maps.get(off);const src=baseTexture(off);if(!src){maps.set(off,null);return null}const map=independent?src.clone():src;map.wrapS=map.wrapT=THREE.RepeatWrapping;if(independent){const uv=scroll?previewUvOffset(scroll,0):[0,0];map.offset.set(uv[0],uv[1]);map.center.set(.5,.5);map.rotation=scroll?previewUvRotation(scroll,0):0}maps.set(off,map);return map};
+   const stageIndex=Number.isInteger(layer?.index)?layer.index:layerIndex;const getMap=off=>{if(!off||!textureOffsets.has(off))return null;if(maps.has(off))return maps.get(off);const src=baseTexture(off);if(!src){maps.set(off,null);return null}const map=independent?src.clone():src;map.wrapS=map.wrapT=THREE.RepeatWrapping;const wrapping=modelMaterialSamplerWrapping(THREE,samplerStates,stageIndex);if(wrapping.wrapS!=null)map.wrapS=wrapping.wrapS;if(wrapping.wrapT!=null)map.wrapT=wrapping.wrapT;if(independent){const uv=scroll?previewUvOffset(scroll,0):[0,0];map.offset.set(uv[0],uv[1]);map.center.set(.5,.5);map.rotation=scroll?previewUvRotation(scroll,0):0}if(wrapping.wrapS!=null||wrapping.wrapT!=null)map.needsUpdate=true;maps.set(off,map);return map};
    let firstOff=0,firstMap=null,img=null;for(const off of frameOffsets){const candidate=getMap(off);if(candidate){firstOff=off;firstMap=candidate;img=imageFor(off);break}}
    const rgba=(layer&&Array.isArray(layer.color)?layer.color:[1,1,1,1]).map((v,i)=>Number.isFinite(v)?v:1);
    const alpha=Math.max(0,Math.min(1,rgba[3]));
-   const ap=alphaProps(img);const stacked=layerCount>1,forceTransparent=stacked||alpha<0.999;
-   if(forceTransparent)ap.transparent=true;
-   if(stacked&&layerIndex>0)ap.depthWrite=false;
-   const m=new THREE.MeshBasicMaterial({map:firstMap,vertexColors:true,side:THREE.DoubleSide,color:new THREE.Color(rgba[0],rgba[1],rgba[2]),opacity:alpha,...ap,polygonOffset:true,polygonOffsetFactor:stacked?-layerIndex:1,polygonOffsetUnits:stacked?-layerIndex:1});
+   const ap=alphaProps(img),replacementOpacity=Number.isFinite(+img?.replacementOpacity)?Math.max(0,Math.min(1,+img.replacementOpacity)):1,stacked=layerCount>1;
+   const nativeBlendProps=modelMaterialNativeBlendProperties(THREE,nativeBlendState),stagePlan=layerIndex>0?modelMaterialTextureStagePlan(textureStageStates,stageIndex):null,hasNativeFramebufferBlend=modelMaterialHasNativeFramebufferBlend(nativeBlendState),nativeStageBlendProps=layerIndex>0&&!hasNativeFramebufferBlend?modelMaterialTextureStageBlendProperties(THREE,stagePlan):null,replaceStage=stagePlan?.kind==='replace',forceTransparent=(!replaceStage&&stacked)||alpha*replacementOpacity<0.999;
+   if(nativeBlendProps)Object.assign(ap,nativeBlendProps);
+   else{if(forceTransparent)ap.transparent=true;if(stacked&&layerIndex>0&&!replaceStage)ap.depthWrite=false}
+   if(nativeStageBlendProps)Object.assign(ap,nativeStageBlendProps);
+   const m=new THREE.MeshBasicMaterial({map:firstMap,vertexColors:true,side:THREE.DoubleSide,color:new THREE.Color(rgba[0],rgba[1],rgba[2]),opacity:alpha*replacementOpacity,...ap,polygonOffset:true,polygonOffsetFactor:stacked&&!replaceStage?-layerIndex:1,polygonOffsetUnits:stacked&&!replaceStage?-layerIndex:1});
    const isAnimated=!!(source&&source.type==='animated'&&frameOffsets.length>1);
-   m.userData={map:firstMap,texOff:firstOff,maps,getMap,mapOff:firstOff,frameOffsets:isAnimated?frameOffsets:null,frameIndex:0,previewStart:previewStart,scroll,tint:rgba,forceTransparent,stacked,layerIndex,getImage:imageFor};
+   m.userData={map:firstMap,texOff:firstOff,maps,getMap,mapOff:firstOff,frameOffsets:isAnimated?frameOffsets:null,frameIndex:0,previewStart:previewStart,scroll,tint:rgba,forceTransparent:!nativeBlendProps&&forceTransparent,stacked,layerIndex,nativeBlendProps,nativeStageBlendProps,stagePlan,stageBlendSuppressedByNativeFramebuffer:hasNativeFramebufferBlend&&!!stagePlan&&stagePlan.kind==='combine',samplerStates,stageIndex,getImage:imageFor};
    mats.push(m);if(isAnimated||hasUvMotion)dynamicMats.push(m);
    const mesh=new THREE.Mesh(geo,m);mesh.userData.kind='geo';if(stacked)mesh.renderOrder=100+groupId*8+layerIndex;g.add(mesh);
   };
@@ -155,10 +158,15 @@ function buildLevel(L,lv){const g=new THREE.Group(),G=lv.geo;
     }else flattenLayerSource(gr.materialOffset||gr.tex,null,defs);
     if(!defs.length&&gr.tex)defs=[{source:{type:'texture',frameOffsets:[gr.tex]},layer:null,layerIndex:0}];
     let lo=255;for(const ix of gr.idx){const a=B.al[ix];if(a<lo)lo=a}const va=lo<250;
-    const count=defs.length;for(let i=0;i<defs.length;i++){
-     const def=defs[i];addPass(geo,def.source,def.layer,i,count,groupOrder++);
+    const count=defs.length,stageStates=gr.effectiveTextureStageStates||gr.nativeTextureStageStates||[],samplerStates=gr.effectiveSamplerStates||gr.nativeSamplerStates||[];
+    const stagePlans=defs.map((def,i)=>{const ix=Number.isInteger(def.layer?.index)?def.layer.index:i;return{index:ix,plan:modelMaterialTextureStagePlan(stageStates,ix)}});
+    const replaceFrom=stagePlans.filter(x=>x.plan.kind==='replace').reduce((m,x)=>Math.max(m,x.index),-1),disableFrom=stagePlans.filter(x=>x.plan.kind==='disabled').reduce((m,x)=>Math.min(m,x.index),Infinity);
+    for(let i=0;i<defs.length;i++){
+     const def=defs[i],stageIndex=Number.isInteger(def.layer?.index)?def.layer.index:i,stagePlan=stagePlans[i].plan;
+     if(stageIndex>=disableFrom||stageIndex<replaceFrom||stagePlan.kind==='disabled'||stagePlan.kind==='passthrough')continue; // Native D3DTOP_DISABLE/SELECTARG(CURRENT) do not draw a texture pass; SELECTARG(TEXTURE) replaces previous stages.
+     addPass(geo,def.source,def.layer,i,count,groupOrder++,gr.nativeBlendState||null,stageStates,samplerStates);
      const m=mats[mats.length-1];m.userData.lv=L;m.userData.vtxA=va;m.userData.grTex=gr.tex;
-     if(va){m.transparent=true;m.depthWrite=false;m.alphaTest=0}
+     if(va){if(!m.userData.nativeBlendProps&&!m.userData.nativeStageBlendProps){m.transparent=true;m.depthWrite=false}m.alphaTest=0}
     }
    }}
  }
@@ -174,7 +182,11 @@ function updateMaterialPreviews(now,force=false){
  for(const m of dynamicMats){const u=m.userData,elapsed=elapsedFor(m),elapsedMs=elapsed;
   if(u.frameOffsets&&u.frameOffsets.length){const ix=enabled?previewFrameIndex(u.frameOffsets.length,elapsedMs,60):0;
    if(force||ix!==u.frameIndex){u.frameIndex=ix;const off=u.frameOffsets[ix],map=u.getMap?u.getMap(off):(u.maps.get(off)||null),img=off&&u.getImage?u.getImage(off):null;
-    u.map=map;u.mapOff=off;m.map=$('tx').checked?map:null;const ap=alphaProps(img);m.transparent=!!(ap.transparent||u.forceTransparent||u.vtxA);m.depthWrite=(u.stacked&&u.layerIndex>0)||u.vtxA?false:ap.depthWrite;m.alphaTest=u.vtxA?0:ap.alphaTest;m.blending=ap.blending;m.needsUpdate=true;
+    u.map=map;u.mapOff=off;m.map=$('tx').checked?map:null;const ap=alphaProps(img),replacementOpacity=Number.isFinite(+img?.replacementOpacity)?Math.max(0,Math.min(1,+img.replacementOpacity)):1;
+    if(u.nativeBlendProps)Object.assign(m,u.nativeBlendProps);
+    else{m.transparent=!!(ap.transparent||u.forceTransparent||u.vtxA||replacementOpacity<0.999);m.depthWrite=(u.stacked&&u.layerIndex>0)||u.vtxA||replacementOpacity<0.999?false:ap.depthWrite;m.blending=ap.blending}
+    if(u.nativeStageBlendProps)Object.assign(m,u.nativeStageBlendProps);
+    m.alphaTest=u.vtxA?0:ap.alphaTest;m.opacity=(u.tint&&Number.isFinite(u.tint[3])?Math.max(0,Math.min(1,u.tint[3])):1)*replacementOpacity;m.needsUpdate=true;
    }
   }
   if(u.scroll){const uv=previewUvOffset(u.scroll,elapsedMs),rotation=previewUvRotation(u.scroll,elapsedMs);for(const map of u.maps.values())if(map){map.offset.set(uv[0],uv[1]);map.center.set(.5,.5);map.rotation=rotation}}
@@ -534,8 +546,8 @@ function retexture(id,off,img){const lv=D.find(x=>x.id===id);if(lv&&lv.geo&&lv.g
     let map=u.maps.get(off)||null;
     if(img){if(!map&&u.getMap)map=u.getMap(off);if(map){map.image={data:img.rgba,width:img.w,height:img.h};map.needsUpdate=true}}
     else if(u.maps.has(off))u.maps.set(off,null);
-    if(u.mapOff===off){const ap=alphaProps(img);if(u.vtxA){ap.transparent=true;ap.depthWrite=false;ap.alphaTest=0}if(u.forceTransparent)ap.transparent=true;if(u.stacked&&u.layerIndex>0)ap.depthWrite=false;
-      u.map=img?map:null;m.map=$('tx').checked?u.map:null;Object.assign(m,ap);m.opacity=(u.tint&&Number.isFinite(u.tint[3]))?Math.max(0,Math.min(1,u.tint[3])):1;}
+    if(u.mapOff===off){const ap=alphaProps(img),replacementOpacity=Number.isFinite(+img?.replacementOpacity)?Math.max(0,Math.min(1,+img.replacementOpacity)):1;if(u.vtxA){ap.transparent=true;ap.depthWrite=false;ap.alphaTest=0}if(u.forceTransparent||replacementOpacity<0.999)ap.transparent=true;if(u.stacked&&u.layerIndex>0)ap.depthWrite=false;if(replacementOpacity<0.999)ap.depthWrite=false;
+      u.map=img?map:null;m.map=$('tx').checked?u.map:null;Object.assign(m,ap);m.opacity=((u.tint&&Number.isFinite(u.tint[3]))?Math.max(0,Math.min(1,u.tint[3])):1)*replacementOpacity;}
     m.needsUpdate=true}
   need=true}
 const viewerApiBindings = {

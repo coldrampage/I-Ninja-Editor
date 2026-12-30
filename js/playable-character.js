@@ -1,6 +1,6 @@
 // Playable-character replacement and head-visibility integration.
 // All edits are applied to the in-memory LCS build, never to loaded source archives.
-import { fixups, siWad, SiAn, siClass } from './vol-core.js?v=step216-bundle-textures-1024';
+import { fixups, siWad, SiAn, siClass } from './vol-core.js?v=step283-d3d-stage-alpha-preview';
 import * as MainRig from './character-rig-test.js?v=step223-native-npc-eyeball-retarget';
 import * as Eyeball10Rig from './character-rig-test-eyeball-10.mjs?v=step216-bundle-textures-1024';
 import * as Eyeball70Rig from './character-rig-test-eyeball-70.mjs?v=step216-bundle-textures-1024';

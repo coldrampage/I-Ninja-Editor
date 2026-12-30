@@ -8,8 +8,8 @@
 //
 // A project stores the user's own TGA bytes (base64) per wad, never any original game data:
 //   textures: [{op:'replace', tex:<object offset>, tga:<base64>}, {op:'add', id:'name', tga:<base64>, assign:[<draw-part offsets>]}]
-import { EC } from './editor-core.js?v=step260-ranxblocker-model-r3';
-import { fixups, parseTga, parseMaterialResources } from './vol-core.js?v=step216-bundle-textures-1024';
+import { EC } from './editor-core.js?v=step283-d3d-stage-alpha-preview';
+import { fixups, parseTga, parseTgaOriginal, inferTextureAlphaMode, parseMaterialResources } from './vol-core.js?v=step283-d3d-stage-alpha-preview';
 
 const isPow2 = n => n > 0 && (n & (n - 1)) === 0;
 const MIN_DIM = 4, MAX_DIM = 1024;
@@ -90,6 +90,85 @@ function tgaInfo(t) {
   return { w, h, typ, len: need };
 }
 
+
+const clamp01 = value => Math.max(0, Math.min(1, Number.isFinite(+value) ? +value : 1));
+const REPLACEMENT_ALPHA_MODES = new Set(['inherit', 'OPAQUE', 'MASK', 'BLEND']);
+function resolveReplacementAlphaMode(settings = {}, originalImage = null) {
+  const requested = REPLACEMENT_ALPHA_MODES.has(settings.alphaMode) ? settings.alphaMode : 'inherit';
+  if (requested !== 'inherit') return requested;
+  const stored = String(settings.inheritAlphaMode || '').toUpperCase();
+  return ['OPAQUE', 'MASK', 'BLEND'].includes(stored) ? stored : inferTextureAlphaMode(originalImage);
+}
+function replacementPreviewImage(image, settings = {}, originalImage = null) {
+  if (!image) return image;
+  const mode = resolveReplacementAlphaMode(settings, originalImage);
+  const cutoff = clamp01(settings.alphaCutoff == null ? 0.5 : settings.alphaCutoff);
+  let rgba = image.rgba, changed = false, hasSoft = !!image.soft;
+  if (mode === 'OPAQUE' || mode === 'MASK' || (mode === 'BLEND' && !hasSoft)) {
+    rgba = new Uint8Array(image.rgba);
+    for (let i = 3; i < rgba.length; i += 4) {
+      const before = rgba[i];
+      const after = mode === 'OPAQUE' ? 255 : mode === 'MASK' ? (before / 255 >= cutoff ? 255 : 0) : (before > 0 ? 254 : 0);
+      if (after !== before) changed = true;
+      rgba[i] = after;
+    }
+  }
+  return {
+    ...image,
+    ...(changed ? { rgba } : {}),
+    alpha: mode === 'OPAQUE' ? false : (mode === 'MASK' ? rgba.some((v, i) => (i & 3) === 3 && v < 255) : (mode === 'BLEND' ? true : image.alpha)),
+    soft: mode === 'BLEND' ? true : (mode === 'MASK' ? false : (mode === 'OPAQUE' ? false : image.soft)),
+    replacementAlphaMode: mode,
+    replacementOpacity: clamp01(settings.opacity)
+  };
+}
+function decodeTgaBytes(tga) {
+  const wrapped = new Uint8Array(0x20 + tga.length);
+  wrapped.set(tga, 0x20);
+  const image = parseTga(wrapped, 0);
+  if (!image) throw new Error('could not decode replacement TGA for alpha settings');
+  return image;
+}
+// Bake alpha settings into the replacement image. LCM texture records do not
+// have a separate material alphaMode field, so the game-facing representation
+// is the alpha channel in the TGA itself. BLEND uses a tiny 254 marker for
+// otherwise-binary/opaque alpha so the image remains distinguishable from MASK.
+function applyReplacementAlphaSettings(tga, settings = {}, originalImage = null) {
+  if (!settings || !Object.prototype.hasOwnProperty.call(settings, 'alphaMode')) return tga;
+  const mode = resolveReplacementAlphaMode(settings, originalImage);
+  const opacity = clamp01(settings.opacity);
+  const cutoff = clamp01(settings.alphaCutoff == null ? 0.5 : settings.alphaCutoff);
+  const image = decodeTgaBytes(tga);
+  const rgba = new Uint8Array(image.rgba);
+  let changed = false, hasSoftInput = false;
+  for (let i = 3; i < rgba.length; i += 4) {
+    const a = rgba[i];
+    if (a !== 0 && a !== 255) hasSoftInput = true;
+  }
+  for (let i = 3; i < rgba.length; i += 4) {
+    const before = rgba[i];
+    let alpha = before;
+    if (mode === 'OPAQUE') alpha = 255;
+    else if (mode === 'MASK') alpha = before / 255 >= cutoff ? 255 : 0;
+    else if (mode === 'BLEND' && !hasSoftInput && before > 0) alpha = 254;
+    alpha = Math.max(0, Math.min(255, Math.round(alpha * opacity)));
+    if (alpha !== before) changed = true;
+    rgba[i] = alpha;
+  }
+  // The legacy TGA reader interprets an entirely-zero alpha channel as an
+  // unused alpha plane and restores it to fully opaque. Keep a single
+  // sub-cutoff sentinel at 0% opacity so the built texture remains invisible
+  // instead of being misread as opaque. (One alpha=1 pixel is discarded by
+  // the normal MASK cutoff and is visually negligible in BLEND mode.)
+  if (opacity === 0) {
+    let anyAlpha = false;
+    for (let i = 3; i < rgba.length; i += 4) if (rgba[i] !== 0) { anyAlpha = true; break; }
+    if (!anyAlpha && rgba.length >= 4) { rgba[3] = 1; changed = true; }
+  }
+  if (!changed) return tga;
+  return encodeTga(rgba, image.w, image.h, {mode: 'truecolour', alpha: true});
+}
+
 // ---- apply the project's texture ops to one wad (A,B) -> {A,B,report}. Offsets are those of the ORIGINAL wad; anything appended keeps them valid.
 function applyTextureOps(A0, B0, ops) {
   if (!ops || !ops.length) return { A: A0, B: B0, report: [] };
@@ -102,14 +181,21 @@ function applyTextureOps(A0, B0, ops) {
     const tga = b64(op.tga), inf = tgaInfo(tga), data = tga.subarray(0, inf.len);
     if (op.op === 'replace') {
       if (!ts.has(op.tex)) throw 'replace: no texture object at 0x' + op.tex.toString(16);
-      const t = op.tex, oldLen = bld.U(t + 0x14), dp = bld.U(t + 0x10);
-      if (dp === t + 0x20 && data.length <= oldLen) { // fits where the original data lives: overwrite in place
-        bld.A.fill(0, t + 0x20, t + 0x20 + oldLen); bld.A.set(data, t + 0x20);
+      const t = op.tex;
+      const originalImage = Object.prototype.hasOwnProperty.call(op, 'alphaMode') ? parseTgaOriginal(A0, t) : null;
+      const replacementTga = Object.prototype.hasOwnProperty.call(op, 'alphaMode')
+        ? applyReplacementAlphaSettings(data, op, originalImage) : data;
+      const replacementInfo = tgaInfo(replacementTga), replacementData = replacementTga.subarray(0, replacementInfo.len);
+      const oldLen = bld.U(t + 0x14), dp = bld.U(t + 0x10);
+      if (dp === t + 0x20 && replacementData.length <= oldLen) { // fits where the original data lives: overwrite in place
+        bld.A.fill(0, t + 0x20, t + 0x20 + oldLen); bld.A.set(replacementData, t + 0x20);
       } else { // does not fit: new block, same texture object (every part/material keeps pointing at it)
-        const p = bld.alloc(data.length, 16); bld.A.set(data, p); bld.W(t + 0x10, p); bld.addRel(t + 0x10);
+        const p = bld.alloc(replacementData.length, 16); bld.A.set(replacementData, p); bld.W(t + 0x10, p); bld.addRel(t + 0x10);
       }
-      bld.W(t + 4, inf.w); bld.W(t + 8, inf.h); bld.W(t + 0x14, data.length);
-      report.push('replaced texture @0x' + t.toString(16) + ' with ' + inf.w + 'x' + inf.h);
+      bld.W(t + 4, replacementInfo.w); bld.W(t + 8, replacementInfo.h); bld.W(t + 0x14, replacementData.length);
+      const alphaNote = Object.prototype.hasOwnProperty.call(op, 'alphaMode')
+        ? ' · alpha ' + resolveReplacementAlphaMode(op, originalImage).toLowerCase() + ' · opacity ' + Math.round(clamp01(op.opacity) * 100) + '%' : '';
+      report.push('replaced texture @0x' + t.toString(16) + ' with ' + replacementInfo.w + 'x' + replacementInfo.h + alphaNote);
     } else if (op.op === 'add') {
       const o = bld.alloc(0x20 + data.length, 16);
       bld.W(o, vt); bld.W(o + 4, inf.w); bld.W(o + 8, inf.h); bld.W(o + 0x0c, 0); bld.W(o + 0x10, o + 0x20); bld.W(o + 0x14, data.length); bld.W(o + 0x18, f18); bld.W(o + 0x1c, 0);
@@ -133,4 +219,4 @@ function listTextures(A, B) {
 // Kind-6 animation and kind-7 layered-material wrappers, retained as separate assets.
 function listMaterialResources(A, B) { return parseMaterialResources(A, B); }
 
-export { quantize, encodeTga, tgaInfo, applyTextureOps, listTextures, listMaterialResources, isPow2, MAX_DIM, importedTextureDimensions };
+export { quantize, encodeTga, tgaInfo, applyTextureOps, listTextures, listMaterialResources, isPow2, MAX_DIM, importedTextureDimensions, resolveReplacementAlphaMode, replacementPreviewImage, applyReplacementAlphaSettings };

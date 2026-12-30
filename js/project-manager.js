@@ -1,7 +1,9 @@
 // Project lifecycle: project JSON loading/saving and patched VOL/AVL generation.
 // All mutable editor state and format-specific helpers are supplied by the coordinator.
-import { applyTextureOps } from './texture-tools.js?v=step216-bundle-textures-1024';
-import { siWad, instances as parseLcsInstances, parseLcm, wadName } from './vol-core.js?v=step216-bundle-textures-1024';
+import { applyTextureOps } from './texture-tools.js?v=step273-lcm-texture-build';
+import { applySurfaceOps } from './surface-tools.js?v=step283-d3d-stage-alpha-preview';
+import { applyLcmMaterialOps } from './lcm-material-tools.js?v=step276-lcm-material-transparency';
+import { siWad, instances as parseLcsInstances, parseLcm, wadName } from './vol-core.js?v=step283-d3d-stage-alpha-preview';
 import { collisionWadSnapshot } from './collision-diagnostics.js?v=step216-bundle-textures-1024';
 import { planTints, applyTintData } from './class-tint.js';
 import {parseIninjaLevelBundle, base64ToBytes} from './custom-models.js?v=step216-bundle-textures-1024';
@@ -130,6 +132,8 @@ export function migrateProjectData(input, playableCharacterProfiles = {}) {
   project.levelModels = Array.isArray(project.levelModels) ? project.levelModels : [];
   project.wads = project.wads && typeof project.wads === 'object' ? project.wads : {};
   project.textures = project.textures && typeof project.textures === 'object' ? project.textures : {};
+  project.surfaces = project.surfaces && typeof project.surfaces === 'object' ? project.surfaces : {};
+  project.lcmMaterials = project.lcmMaterials && typeof project.lcmMaterials === 'object' ? project.lcmMaterials : {};
   project.tints = project.tints && typeof project.tints === 'object' ? project.tints : {};
   project.audioAssets = project.audioAssets && typeof project.audioAssets === 'object' ? project.audioAssets : {};
   project.display = project.display && typeof project.display === 'object' ? project.display : {};
@@ -180,7 +184,7 @@ export function migrateProjectData(input, playableCharacterProfiles = {}) {
     const targets = project.dependencies.targets, prior = targets[wadName] && typeof targets[wadName] === 'object' ? targets[wadName] : {};
     const uses = new Set([...(Array.isArray(prior.uses) ? prior.uses : []), use]);
     const vol = prior.vol || project.wads[wadName]?.vol || project.scripts[wadName]?.vol || inferVolumeName(wadName);
-    const legacyWad = project.wads[wadName] || project.scripts[wadName] || project.textures[wadName] || project.tints[wadName] || {};
+    const legacyWad = project.wads[wadName] || project.scripts[wadName] || project.textures[wadName] || project.surfaces[wadName] || project.lcmMaterials[wadName] || project.tints[wadName] || {};
     const fingerprint = prior.fingerprint || legacyWad.fp || null;
     const bytes = prior.legacyVolumeBytes || legacyVolumeBytes(vol);
     targets[wadName] = {
@@ -202,6 +206,19 @@ export function migrateProjectData(input, playableCharacterProfiles = {}) {
       const target = targetRecord(scriptName, 'script-edits');
       if (target && Object.keys(script.sounds).length) target.avlRequired = true;
     }
+  }
+  for (const [w, record0] of Object.entries(project.surfaces)) {
+    const record = record0 && typeof record0 === 'object' ? record0 : {};
+    record.ops = Array.isArray(record.ops) ? record.ops.filter(op => op && Number.isInteger(Number(op.part)) && Number.isInteger(Number(op.owner)) && Number.isInteger(Number(op.textureOffset))) : [];
+    for (const op of record.ops) if (op.previewBlend != null && !['auto', 'normal', 'additive', 'subtractive', 'opaque'].includes(String(op.previewBlend))) delete op.previewBlend;
+    if (record.ops.length) targetRecord(w, 'surface-overrides');
+    project.surfaces[w] = record;
+  }
+  for (const [w, record0] of Object.entries(project.lcmMaterials)) {
+    const record = record0 && typeof record0 === 'object' ? record0 : {};
+    record.ops = Array.isArray(record.ops) ? record.ops.filter(op => op && Number.isInteger(Number(op.part)) && Number.isInteger(Number(op.materialOffset)) && Number.isInteger(Number(op.textureOffset)) && ['inherit','normal','additive','subtractive','opaque'].includes(String(op.blendOperation || 'inherit')) && (op.opacity == null || (Number.isFinite(Number(op.opacity)) && Number(op.opacity) >= 0 && Number(op.opacity) <= 1))) : [];
+    if (record.ops.length) targetRecord(w, 'lcm-material-overrides');
+    project.lcmMaterials[w] = record;
   }
   for (const w of Object.keys(project.wads)) {
     const record = project.wads[w] && typeof project.wads[w] === 'object' ? project.wads[w] : {};
@@ -315,6 +332,8 @@ export function migrateProjectData(input, playableCharacterProfiles = {}) {
   for (const [targetWad, record] of Object.entries(project.customModels)) if ((record.assets || []).length || (record.instances || []).length) liveTargets.add(targetWad);
   for (const [targetWad, record] of Object.entries(project.scripts)) if (Object.keys(record.blocks || {}).length || Object.keys(record.sounds || {}).length) liveTargets.add(targetWad);
   for (const [targetWad, record] of Object.entries(project.textures)) if (record.ops.length) liveTargets.add(targetWad);
+  for (const [targetWad, record] of Object.entries(project.surfaces)) if ((record.ops || []).length) liveTargets.add(targetWad);
+  for (const [targetWad, record] of Object.entries(project.lcmMaterials)) if ((record.ops || []).length) liveTargets.add(targetWad);
   for (const [targetWad, record] of Object.entries(project.tints)) if (Object.keys(record.inst).length) liveTargets.add(targetWad);
   for (const record of project.levelModels) if (record && typeof record === 'object') {
     const targetLcm = String(record.targetLcm || '').trim();
@@ -658,6 +677,28 @@ export function installProjectManager({
     return out;
   }
 
+  // Per-use LCS model-part surface edits: offsets are tied to the base wad fingerprint.
+  function surfacesFp() {
+    const PRJ=getProject(),out={};
+    for(const w in PRJ.surfaces||{}){
+      const T=PRJ.surfaces[w];if(!T||!Array.isArray(T.ops)||!T.ops.length)continue;
+      const g=getWad(w);if(g){const fp={A:EC.fnv(g.A),B:EC.fnv(g.B)};if(T.fp&&(T.fp.A!==fp.A||T.fp.B!==fp.B))throw w+' surface overrides were made for a different base wad';T.fp=fp;T.vol=volOf(w)||T.vol||getVolName();}
+      out[w]={vol:T.vol,fp:T.fp,ops:T.ops};
+    }
+    return out;
+  }
+
+  // Per-draw-part LCM render-state operations; the state table belongs to the use, not the shared kind-7 material.
+  function lcmMaterialsFp() {
+    const PRJ=getProject(),out={};
+    for(const w in PRJ.lcmMaterials||{}){
+      const T=PRJ.lcmMaterials[w];if(!T||!Array.isArray(T.ops)||!T.ops.length)continue;
+      const g=getWad(w);if(g){const fp={A:EC.fnv(g.A),B:EC.fnv(g.B)};if(T.fp&&(T.fp.A!==fp.A||T.fp.B!==fp.B))throw w+' LCM material overrides were made for a different base wad';T.fp=fp;T.vol=volOf(w)||T.vol||getVolName();}
+      out[w]={vol:T.vol,fp:T.fp,ops:T.ops};
+    }
+    return out;
+  }
+
   // Colour tints: {wad:{vol,fp,inst:{index:[r,g,b]}}}; instance indices refer to the base wad, so the fingerprint is checked.
   function tintsFp() {
     const PRJ = getProject(), out = {};
@@ -766,7 +807,7 @@ export function installProjectManager({
       throw 'destination ' + key + ' was loaded from ' + actualVolume + ', but this project expects ' + expectedVolume;
     }
     const fingerprint = currentWadFingerprint(key), volumeFingerprint = loadedVolumeFingerprint(key);
-    const legacyTarget = project.wads && project.wads[key] || project.scripts && project.scripts[key] || project.textures && project.textures[key] || project.tints && project.tints[key] || {};
+    const legacyTarget = project.wads && project.wads[key] || project.scripts && project.scripts[key] || project.textures && project.textures[key] || project.surfaces && project.surfaces[key] || project.tints && project.tints[key] || {};
     const expectedFingerprint = prior.fingerprint || legacyTarget.fp || null;
     const expectedVolumeBytes = prior.legacyVolumeBytes || (() => { const entry = Object.entries(project.vols || {}).find(([name]) => String(name).toLowerCase() === String(expectedVolume || actualVolume || '').toLowerCase()); const n = entry && Number(entry[1]); return Number.isSafeInteger(n) && n > 0 ? n : null; })();
     if (expectedFingerprint && fingerprint && (expectedFingerprint.A !== fingerprint.A || expectedFingerprint.B !== fingerprint.B)) {
@@ -792,7 +833,7 @@ export function installProjectManager({
     deps.targets[key] = record;
     return record;
   }
-  function captureProjectFingerprints(cleanWads = clean(), scriptWads = buildScriptWadsFp(), textureWads = texturesFp(), tintWads = tintsFp()) {
+  function captureProjectFingerprints(cleanWads = clean(), scriptWads = buildScriptWadsFp(), textureWads = texturesFp(), tintWads = tintsFp(), surfaceWads = surfacesFp(), lcmMaterialWads = lcmMaterialsFp()) {
     const PRJ = getProject(), deps = ensureDependencyTables();
     const sourceRefs = new Map(), targetRefs = new Map(), targetAvl = new Set(), liveVolumes = new Set();
     const addSource = (wadName, use, className = null) => {
@@ -851,6 +892,14 @@ export function installProjectManager({
     for (const targetWad of Object.keys(tintWads || {})) {
       addTarget(targetWad, 'colour-tints');
       captureTargetFingerprint(targetWad, 'colour-tints');
+    }
+    for (const targetWad of Object.keys(surfaceWads || {})) {
+      addTarget(targetWad, 'surface-overrides');
+      captureTargetFingerprint(targetWad, 'surface-overrides');
+    }
+    for (const targetWad of Object.keys(lcmMaterialWads || {})) {
+      addTarget(targetWad, 'lcm-material-overrides');
+      captureTargetFingerprint(targetWad, 'lcm-material-overrides');
     }
     for (const record of PRJ.levelModels || []) if (record) {
       if (record.targetLcm) {
@@ -1046,8 +1095,8 @@ export function installProjectManager({
 
   async function captureProjectSnapshot() {
     const PRJ = getProject();
-    const wads = withFp(), scr = buildScriptWadsFp(), tx = texturesFp(), tn = tintsFp();
-    const dependencies = captureProjectFingerprints(wads, scr, tx, tn);
+    const wads = withFp(), scr = buildScriptWadsFp(), tx = texturesFp(), tn = tintsFp(), sv = surfacesFp(), lm = lcmMaterialsFp();
+    const dependencies = captureProjectFingerprints(wads, scr, tx, tn, sv, lm);
     await captureAvlFingerprints();
     const vv = {...PRJ.vols};
     for (const f of Viewer.files) if (f.vol) vv[f.vol] = f.buf.byteLength;
@@ -1056,7 +1105,7 @@ export function installProjectManager({
       app: 'ininja-editor', v: CURRENT_PROJECT_VERSION, vols: PRJ.vols, dependencies,
       models: PRJ.models || {}, customModels: PRJ.customModels || {}, levelModels:PRJ.levelModels || [],
       prefabs: PRJ.prefabs || [], audioAssets: PRJ.audioAssets || {}, wads, scripts: scr,
-      textures: tx, tints: tn, display: PRJ.display || {},
+      textures: tx, surfaces: sv, lcmMaterials: lm, tints: tn, display: PRJ.display || {},
       playerCharacter:PRJ.playerCharacter || {enabled:false,profile:'twikki',replaceMain:true,replaceEyeball:true,hideHead:true,customFillAllSkinSlots:true,customFillAllSkinSlotsExplicit:false}
     };
   }
@@ -1183,13 +1232,13 @@ export function installProjectManager({
   $('ed_patch').onclick = async () => {
     try {
       if (!isVol()) throw 'load the original .vol first';
-      const wads = withFp(), sc = buildScriptWadsFp(), tx = texturesFp(), tn = tintsFp();
-      captureProjectFingerprints(wads, sc, tx, tn);
+      const wads = withFp(), sc = buildScriptWadsFp(), tx = texturesFp(), tn = tintsFp(), sv = surfacesFp(), lm = lcmMaterialsFp();
+      captureProjectFingerprints(wads, sc, tx, tn, sv, lm);
       await ensureProjectDependencies(getProject());
       // Loading dependencies may have brought additional target/source WADs and
       // their paired archives into memory. Capture their identities before any
       // binary patching begins, so an unverified legacy row becomes verifiable.
-      captureProjectFingerprints(wads, sc, tx, tn);
+      captureProjectFingerprints(wads, sc, tx, tn, sv, lm);
       await captureAvlFingerprints();
       const customModelRecords = getProject().customModels || {};
       const customAssets = Object.values(customModelRecords).reduce((n,c)=>n+(c.assets||[]).length,0), customInstances = Object.values(customModelRecords).reduce((n,c)=>n+(c.instances||[]).length,0);
@@ -1234,7 +1283,7 @@ export function installProjectManager({
       const regularNativeLevelModelRecords = nativeLevelModelRecords.filter(r => !String(r.standaloneId || '').trim());
       const levelModelWads = [...new Set(objectLevelModelRecords.map(pairedLcs))];
       const nativeLevelModelWads = [...new Set(regularNativeLevelModelRecords.map(r => String(r.targetLcm)))];
-      const requiredTargetFingerprints = [...new Set([...Object.keys(wads), ...Object.keys(sc), ...Object.keys(tx), ...Object.keys(tn), ...customModelWads, ...levelModelWads, ...nativeLevelModelWads])];
+      const requiredTargetFingerprints = [...new Set([...Object.keys(wads), ...Object.keys(sc), ...Object.keys(tx), ...Object.keys(tn), ...Object.keys(sv), ...Object.keys(lm), ...customModelWads, ...levelModelWads, ...nativeLevelModelWads])];
       const missingLevelLcs = levelModelWads.filter(w => !getWad(w));
       if (missingLevelLcs.length) throw 'load the paired LCS file(s) for the selected object-mode level chunk(s): ' + missingLevelLcs.join(', ');
       const nativeStartLcsWads = [...new Set(regularNativeLevelModelRecords.filter(r => r.placementMode !== 'world').map(pairedLcs))];
@@ -1265,14 +1314,14 @@ export function installProjectManager({
       }
       // Capture the actual dynamic character scan targets (including optional
       // head-visibility patch WADs) before fingerprint validation and patching.
-      captureProjectFingerprints(wads, sc, tx, tn);
+      captureProjectFingerprints(wads, sc, tx, tn, sv, lm);
       const allRequiredTargets = [...new Set([...requiredTargetFingerprints, ...(pcConfig.enabled ? pcConfig.discoveredWads || [] : []), ...levelModelRecords.flatMap(record => {
         const donor = String(record && record.cleanDonorLcm || '').trim();
         return donor ? [donor, donor.replace(/\.LCM$/i, '.LCS')] : [];
       })])];
       await verifyProjectDependencies(allRequiredTargets);
       const standaloneTargetWads = new Set(standaloneRecords.map(record => String(record.standaloneId || '').trim().toLowerCase() + '.lcs'));
-      const names = [...new Set([...Object.keys(wads), ...Object.keys(sc), ...Object.keys(tx), ...Object.keys(tn), ...customModelWads, ...levelModelWads, ...nativeLevelModelWads, ...(pcConfig.enabled ? pcDiscovery.wads : [])])].filter(w => getWad(w) && !standaloneTargetWads.has(String(w).toLowerCase()));
+      const names = [...new Set([...Object.keys(wads), ...Object.keys(sc), ...Object.keys(tx), ...Object.keys(tn), ...Object.keys(sv), ...Object.keys(lm), ...customModelWads, ...levelModelWads, ...nativeLevelModelWads, ...(pcConfig.enabled ? pcDiscovery.wads : [])])].filter(w => getWad(w) && !standaloneTargetWads.has(String(w).toLowerCase()));
       const pend = [...new Set([...pending(wads), ...Object.keys(sc).filter(w => !getWad(w)).map(w => sc[w].vol || w.split('-')[0] + '.vol'), ...customModelWads.filter(w => !getWad(w)).map(w => w.split('-')[0] + '.vol'), ...levelModelWads.filter(w => !getWad(w)).map(w => volOf(w) || w.split('-')[0] + '.vol'), ...nativeLevelModelWads.filter(w => !getWad(w)).map(w => volOf(w) || w.split('-')[0] + '.vol')])];
       if (!names.length && !standaloneRecords.length) {
         const importedLevelBundles = (getProject().levelModels || []).filter(r => r && typeof r.bundle === 'string').length;
@@ -1287,7 +1336,7 @@ export function installProjectManager({
         (standaloneByVol[volume] = standaloneByVol[volume] || []).push(record);
       }
       const buildVolumes = [...new Set([...Object.keys(byVol), ...Object.keys(standaloneByVol)])];
-      const srcWad = n => getWad(n), healed = [], outs = [], texRep = [], tintRep = [], customModelReports = [], nativeLevelReports = [], standaloneReports = [], playableCharacterReports = [], playableCharacterWarnings = [...(pcDiscovery.scanWarnings || [])];
+      const srcWad = n => getWad(n), healed = [], outs = [], texRep = [], tintRep = [], surfaceRep = [], lcmMaterialRep = [], customModelReports = [], nativeLevelReports = [], standaloneReports = [], playableCharacterReports = [], playableCharacterWarnings = [...(pcDiscovery.scanWarnings || [])];
       let i = 0;
       for (const V of buildVolumes) {
         const rep = {}, additions = {}, avlAdditions = {}, plans = {};
@@ -1302,8 +1351,13 @@ export function installProjectManager({
           // Legacy direct-LCM writer retained for compatibility with old projects.
           // New builds schedule .inilevel objects against the paired .LCS instead.
           if (/\.LCM$/i.test(w)) {
+            if(sv[w])throw w+': LCS surface-opacity operations cannot target an LCM; use the per-part LCM material controls instead';
             const assigned = regularNativeLevelModelRecords.filter(r => r.targetLcm.toLowerCase() === w.toLowerCase());
-            if (!assigned.length) throw w + ': an LCM was queued without an native-static .inilevel bundle';
+            // Existing LCMs may be texture-replacement targets in their own
+            // right. Only require a native-static .inilevel bundle when this
+            // LCM was queued for a native geometry append; texture-only edits
+            // must not be routed through that unrelated level-model guard.
+            if (!assigned.length && !tx[w] && !lm[w]) throw w + ': an LCM was queued without a native-static .inilevel bundle, texture replacement or material-state override';
             let currentA = A, currentB = B;
             const bundleReports = [];
             for (const record of assigned) {
@@ -1325,8 +1379,18 @@ export function installProjectManager({
               const visibilitySummary = (visibility.addedDescriptors || 0) + ' visibility descriptor(s) assigned to spatial cells ' + (visibility.assignments || []).map(a => (a.name || 'part') + ': [' + (a.cells || []).join(', ') + ']').join('; ') + '; ' + (visibility.orphanDescriptors ?? 'unknown') + ' orphan descriptor(s)';
               bundleReports.push((record.name || data.manifest.name || record.sourceName || 'level bundle') + ' (' + placementDescription + (writerOptions.forceSingleSided ? '; single-sided diagnostic' : '') + (writerOptions.untextured ? '; vertex-colour-only diagnostic' : '') + (writerOptions.useTemplateTexture ? '; retail-template-texture control' : '') + (writerOptions.clearTemplateFlag200 ? '; cleared template part flag 0x200 only' : '') + (writerOptions.clearTemplateFlag20 ? '; cleared template part flag 0x20 only' : '') + (writerOptions.referenceStaticTemplate ? '; plain Heart Room Wall static-template diagnostic' : '') + (built.added.singleLayerMaterialStage1Reset ? '; stage 1 COLOROP disabled for single-layer custom textures' : '') + '): ' + built.added.parts + ' native render part(s), ' + built.added.triangles + ' native render triangles (' + built.added.sourceTriangles + ' source' + (built.added.doubleSidedParts ? ', ' + built.added.doubleSidedParts + ' two-sided part(s) expanded for back-face visibility' : '') + '), ' + built.added.textures + ' texture(s), ' + built.resourceDirectory.tex + ' texture and ' + built.resourceDirectory.mesh + ' vertex-buffer directory entries; ' + visibilitySummary + '; ' + built.added.collisionPreserved + ' existing collision triangles/tags/auxiliary flags retained, ' + built.added.collisionSourceTriangles + ' imported source collision faces placed into ' + built.added.collisionTriangles + ' final KD query regions (' + built.added.collisionDuplicatePlacements + ' additional whole-face copies) in a ' + (built.readback.collisionKdNodes || 'existing') + '-node KD tree; linked into opaque draw queue; per-part bounds: ' + partBoundsSummary + (built.placementWarning ? '. PLACEMENT WARNING: ' + built.placementWarning : '') + (built.collisionStructureWarning ? '. COLLISION WARNING: ' + built.collisionStructureWarning : ''));
             }
+            if (tx[w]) {
+              const textureResult = applyTextureOps(currentA, currentB, tx[w].ops);
+              currentA = textureResult.A; currentB = textureResult.B;
+              texRep.push(w + ': ' + textureResult.report.join('; '));
+            }
+            if (lm[w]) {
+              const materialResult = applyLcmMaterialOps(currentA, currentB, lm[w].ops, w);
+              currentA = materialResult.A; currentB = materialResult.B;
+              lcmMaterialRep.push(w + ': ' + materialResult.report.join('; '));
+            }
             rep[w] = EC.packWad(hdr, currentA, currentB);
-            nativeLevelReports.push(w + ': ' + bundleReports.join(' | '));
+            if (bundleReports.length) nativeLevelReports.push(w + ': ' + bundleReports.join(' | '));
             continue;
           }
           // Keep the untouched level's import set so resource-directory repair
@@ -1408,12 +1472,14 @@ export function installProjectManager({
           const r = EC.healResDir(r0.A, r0.B, baseResourceFixups);
           if(hasCustomBuild)recordCollisionDiagnostics(w,V,baseA,baseB,beforeCustomA,beforeCustomB,afterCustomA,afterCustomB,r.A,r.B,buildCustomRec);
           if (r.added.tex || r.added.mesh || (r.removed && (r.removed.tex || r.removed.mesh || r.removed.invalidVertexResources))) healed.push(w + ' (+' + r.added.tex + ' tex, +' + r.added.mesh + ' mesh' + (r.removed && (r.removed.tex || r.removed.mesh || r.removed.invalidVertexResources) ? ', removed ' + r.removed.tex + ' stale tex, ' + r.removed.mesh + ' stale mesh and ' + r.removed.invalidVertexResources + ' malformed vertex resource(s)' : '') + ')');
+          let finalA=r.A,finalB=r.B;
+          if(sv[w]){if(!/\.LCS$/i.test(w))throw w+': per-surface overrides are currently supported only for direct LCS model-part uses';const sr=applySurfaceOps(finalA,finalB,sv[w].ops,w);finalA=sr.A;finalB=sr.B;surfaceRep.push(w+': '+sr.report.join('; '));}
           if (sp && sp.adds.length) {
             const dh = new DataView(hdr.buffer, hdr.byteOffset);
             dh.setUint32(0x78, sp.h78, true); dh.setUint32(0x7c, sp.h7c, true);
             plans[w] = sp;
           }
-          rep[w] = EC.packWad(hdr, r.A, r.B);
+          rep[w] = EC.packWad(hdr, finalA, finalB);
         }
         // Standalone chunks have two modes:
         // - selected template: clone that retail LCS/LCM/PCA pair as-is;
@@ -1749,6 +1815,8 @@ export function installProjectManager({
         (outs.some(o => o.ap) ? ' Sounds were copied, so a patched .avl was built for ' + outs.filter(o => o.ap).map(o => o.V).join(', ') + ': install it together with its .vol.' : '') +
         (healed.length ? ' Added missing entries to the level resource directory: ' + healed.join(', ') + '.' : '') +
         (texRep.length ? ' Textures: ' + texRep.join(' | ') + '.' : '') +
+        (surfaceRep.length ? ' Surface overrides: ' + surfaceRep.join(' | ') + '.' : '') +
+        (lcmMaterialRep.length ? ' LCM material overrides: ' + lcmMaterialRep.join(' | ') + '.' : '') +
         (tintRep.length ? ' Colour tints: ' + tintRep.join(' | ') + '.' : '') +
         (customModelReports.length ? ' Custom models: ' + customModelReports.join(' | ') + '.' : '') +
         (nativeLevelReports.length ? ' Native level build: ' + nativeLevelReports.join(' | ') + '.' : '') +

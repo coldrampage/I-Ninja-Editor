@@ -1,8 +1,8 @@
-import { instances, analyseStrats } from './vol-core.js?v=step216-bundle-textures-1024';
+import { instances, analyseStrats } from './vol-core.js?v=step283-d3d-stage-alpha-preview';
 import { classNameUseIndex } from './prefabs.js?v=step264-kappa-destination-aware-safety';
-import { startRandomizerWorker } from './randomizer-worker-client.js?v=step266-guardian-level-shuffle';
+import { startRandomizerWorker } from './randomizer-worker-client.js?v=step271-enemy-model-copy-cache-fix';
 import { drainRandomizerApplySteps, runRandomizerApplySteps, createRandomizerApplyOverlay } from './randomizer-apply-runtime.js?v=step260-ranxblocker-model-r3';
-import { startRandomizerApplyWorker } from './randomizer-apply-worker-client.js?v=step266-guardian-level-shuffle';
+import { startRandomizerApplyWorker } from './randomizer-apply-worker-client.js?v=step271-enemy-model-copy-cache-fix';
 
 const EXPECTED_VOLUMES = [10, 20, 30, 40, 50];
 const OBJECTIVE_REGISTERS = [3, 4, 6, 7];
@@ -630,14 +630,83 @@ const LEVEL_PROTECTED_ENEMY_CLASSES = new Map([
   ['30-13|Kappa', '30-13 override: Kappa is wired to the door sequence; never randomized'],
   ['30-24|Kappa', '30-24 override: Kappa is wired to the turret-door sequence; never randomized']
 ]);
+// A donor's class scripts may be copied identically, but its model resources
+// are resolved against each destination LCS. These retail-specific cases have
+// different local model/split-model implementations and must not use the 70-09
+// donor. Use a destination-native implementation where one is known to work;
+// otherwise omit that donor from that destination only.
+const LEVEL_ENEMY_DONOR_RULES = new Map([
+  ['20-03|FightableFuseLightingRanx', {
+    mode: 'local',
+    reason: 'uses the native 20-03 Fuse Ranx model and split-model set; the imported 70-09 model set is unsafe here'
+  }],
+  ['20-08|FightableFuseLightingRanx', {
+    mode: 'exclude',
+    reason: '20-08 has incompatible local Rax rig/model resources; the imported Fuse Ranx resolves to the wrong skeleton'
+  }],
+  ['20-21|FightableFuseLightingRanx', {
+    mode: 'exclude',
+    reason: '20-21 has an incompatible local Rax combat/model setup; the imported Fuse Ranx crashes on hit'
+  }],
+  ['20-25|FightableFuseLightingRanx', {
+    mode: 'exclude',
+    reason: '20-25 has incompatible local Rax rig and split-model resources; the imported Fuse Ranx uses the wrong skeleton and standard sword split model'
+  }],
+  ['20-27|FightableFuseLightingRanx', {
+    mode: 'exclude',
+    reason: '20-27 has incompatible local Rax rig and split-model resources; the imported Fuse Ranx uses the wrong skeleton and standard sword split model'
+  }],
+  ['50-08|StrikeForceBallRanx', {
+    mode: 'local',
+    reason: 'uses the native 50-08 StrikeForceBallRanx model variant instead of importing the incompatible 70-09 ball/head resources'
+  }]
+]);
+const levelEnemyDonorRuleKey = (level, donorName) => String(level || '') + '|' + String(donorName || '');
 const PROTECTED_ENEMY_CLASS = /^(?:Mine_?LayerRax_Patrol|CopterRanx|(?:Ranx|Rax|Kappa)Captain(?:_|$))/i;
 const DONOR_ARENA_WADS = new Set(['70-09.LCS', '70-10.LCS']);
 // These verified donors declare only the spawner/default-spawn flag in R0.
 // They are intentionally usable for replacements with longer source register
 // layouts: the class switch shrinks the init array to one slot and R0 survives.
 const R0_ONLY_ENEMY_DONORS = new Set(['StrikeForceBallRanx', 'GuardDog', 'SpikeyBagaman']);
-function donorFitsEnemyRegisters(donor, sourceNinit) {
-  return donor.ninit >= sourceNinit || (R0_ONLY_ENEMY_DONORS.has(donor.name) && donor.ninit === 1);
+function donorFitsEnemyRegisters(donor, sourceNinit, sourceName = '') {
+  // RanxBlocker has one extra class-specific register: R3 is only its
+  // model-variant offset. When replacing it with ordinary Ranx, dropping this
+  // final register is safe (the core LCS writer already supports this shrink).
+  const safeRanxBlockerToRanxShrink = donor.name === 'Ranx' && sourceName === 'RanxBlocker'
+    && sourceNinit === 4 && donor.ninit === 3;
+  return donor.ninit >= sourceNinit
+    || (R0_ONLY_ENEMY_DONORS.has(donor.name) && donor.ninit === 1)
+    || safeRanxBlockerToRanxShrink;
+}
+
+function enemyDonorSourceRestrictionReason(donor, source) {
+  if (!donor || !source) return 'replacement donor/source metadata is incomplete';
+  const levelRule = LEVEL_ENEMY_DONOR_RULES.get(levelEnemyDonorRuleKey(source.level, donor.name));
+  if (levelRule && levelRule.mode === 'exclude') return levelRule.reason;
+  if (levelRule && levelRule.mode === 'local'
+    && (!donor.localLevelVariant || String(donor.wad || '').toLowerCase() !== String(source.wad || '').toLowerCase())) {
+    return 'this destination requires its native ' + donor.name + ' implementation from ' + source.wad + ' instead of the imported arena variant';
+  }
+  if (donor.name === 'FightableFuseLightingRanx') {
+    // Kappa has a different rig, hit/split behaviour and model contract. Even
+    // in a multi-member EnemyGenerator the Fuse Ranx replacement crashes when
+    // it is cut apart, so never pair these two classes.
+    if (source.name === 'Kappa') return 'FightableFuseLightingRanx is never used to replace Kappa; Kappa and Fuse Ranx have incompatible combat/split-model behaviour';
+    // FightableFuseLightingRanx is a group-oriented arena enemy. The retail
+    // donor is spawned as a seven-member EnemyGenerator group. Do not introduce
+    // it into singleton (or ungrouped) spawners. If an enemy has several parent
+    // EnemyGenerators, every containing group must have multiple combat members.
+    const groups = source.enemyGeneratorGroupSizes;
+    if (!Array.isArray(groups) || !groups.length || !groups.every(size => Number.isInteger(size) && size >= 2)) {
+      return 'FightableFuseLightingRanx is only offered for EnemyGenerator groups containing at least two actual combat enemies';
+    }
+  }
+  return '';
+}
+
+function donorFitsEnemySource(donor, source) {
+  if (!donorFitsEnemyRegisters(donor, source && source.ninit, source && source.name)) return false;
+  return !enemyDonorSourceRestrictionReason(donor, source);
 }
 
 // Find donor dependencies (including every class copied with a shared code
@@ -701,6 +770,16 @@ function isEnemyArenaSource(file) {
   return DONOR_ARENA_WADS.has(String(file && file.name || '').toUpperCase());
 }
 
+function isEnemyGeneratorCombatMember(className) {
+  const name = String(className || '');
+  // EnemyGenerator registers can also point at helper objects such as
+  // JumpOutRanxBlocker. Those are level mechanics/animation blockers, not
+  // additional combatants, and must not make a singleton Fuse-Ranx spawn look
+  // like a multi-enemy encounter. Count only known combat enemies: supported
+  // donor types plus progression-protected enemy classes.
+  return ENEMY_DONOR_NAMES.has(name) || PROTECTED_ENEMY_CLASS.test(name);
+}
+
 function indexLinksByEntity(links) {
   const byEntity = new Map();
   for (const link of links || []) {
@@ -726,16 +805,37 @@ function indexIncomingEnemyLinks(entities, S, linksByEntity) {
     const sourceInstance = S.w.instances[sourceIndex];
     const sourceClass = sourceInstance && S.w.classes[sourceInstance.cls];
     if (!sourceEntity || !sourceInstance || !sourceClass || !Number.isInteger(sourceClass.ninit)) continue;
+    const resolved = [];
+    const generatorMembers = new Set();
     for (const link of links || []) {
       const register = Number(link && link[1]);
       if (!Number.isInteger(register) || register < 0 || register >= sourceClass.ninit) continue;
       const slot = sourceInstance.init + register * 4;
       if (!Number.isInteger(slot) || slot < 0 || slot + 4 > S.A.length || S.w.rel.has(slot)) continue;
       const targetIndex = S.U(slot) >>> 0;
-      if (!entityByIndex.has(targetIndex)) continue;
+      const targetEntity = entityByIndex.get(targetIndex);
+      if (!targetEntity) continue;
+      resolved.push({ targetIndex, register });
+      // EnemyGenerator R1 can chain to another EnemyGenerator, and R25 can
+      // point to the auxiliary shield. Its other registers can also reference
+      // helper objects (notably JumpOutRanxBlocker). Count only verified
+      // combat-enemy classes, not every non-generator object in the link table.
+      if (String(sourceEntity.n || '') === 'EnemyGenerator'
+        && isEnemyGeneratorCombatMember(targetEntity.n)) {
+        generatorMembers.add(targetIndex);
+      }
+    }
+    const enemyGeneratorGroupSize = String(sourceEntity.n || '') === 'EnemyGenerator'
+      ? generatorMembers.size : null;
+    for (const { targetIndex, register } of resolved) {
       let refs = incoming.get(targetIndex);
       if (!refs) incoming.set(targetIndex, refs = []);
-      refs.push({ source: sourceIndex, name: String(sourceEntity.n || ''), register });
+      refs.push({
+        source: sourceIndex,
+        name: String(sourceEntity.n || ''),
+        register,
+        enemyGeneratorGroupSize
+      });
     }
   }
   return incoming;
@@ -797,7 +897,7 @@ export function scanEnemyRandomizer({ Viewer, EC, getWad, project = {}, instance
   const donorPool = donorRoster.map(donor => donorByName.get(donor.name)).filter(Boolean);
   const donorCounts = Object.fromEntries(donorPool.map(donor => [donor.name, donor.ninit]));
   const records = [], classCounts = Object.create(null), protectedCounts = Object.create(null);
-  const targetVariantExclusions = [];
+  const targetVariantExclusions = [], spawnerDonorExclusions = [], levelDonorExclusions = [], localDonorOverrides = [];
   let scannedLevels = 0;
   const targetFiles = files.filter(file => !isEnemyArenaSource(file));
   let targetFileIndex = 0;
@@ -817,7 +917,30 @@ export function scanEnemyRandomizer({ Viewer, EC, getWad, project = {}, instance
       const linksByEntity = indexLinksByEntity(S.w.links);
       const incomingLinksByEntity = indexIncomingEnemyLinks(entities, S, linksByEntity);
       const targetClassNames = new Set((S.w.classes || []).map(record => String(record && record.name || '')).filter(Boolean));
-      const potentiallyUnsafeDonors = donorPool.filter(donor =>
+      const targetClassesByName = new Map((S.w.classes || []).map(record => [String(record && record.name || ''), record]));
+      const levelDonorPool = [];
+      for (const donor of donorPool) {
+        const rule = LEVEL_ENEMY_DONOR_RULES.get(levelEnemyDonorRuleKey(level, donor.name));
+        if (rule && rule.mode === 'exclude') {
+          levelDonorExclusions.push({ level, wad: wadName, donor: donor.name, reason: rule.reason });
+          continue;
+        }
+        if (rule && rule.mode === 'local') {
+          const localClass = targetClassesByName.get(donor.name);
+          const localInstance = entities.some(entity => entity.n === donor.name);
+          if (!localClass || !localInstance || !Number.isInteger(localClass.ninit)) {
+            levelDonorExclusions.push({ level, wad: wadName, donor: donor.name,
+              reason: 'the verified destination-native donor implementation is not present in this LCS; the imported arena donor is withheld instead' });
+            continue;
+          }
+          const localDonor = { ...donor, wad: wadName, ninit: localClass.ninit, scriptVariantRisks: [], localLevelVariant: true };
+          levelDonorPool.push(localDonor);
+          localDonorOverrides.push({ level, wad: wadName, donor: donor.name, sourceWad: donor.wad, reason: rule.reason });
+          continue;
+        }
+        levelDonorPool.push(donor);
+      }
+      const potentiallyUnsafeDonors = levelDonorPool.filter(donor =>
         (donor.scriptVariantRisks || []).some(risk => targetClassNames.has(risk.name)));
       const targetUnsafeDonors = new Map();
       // Presence of a same-named dependency is enough to make this a potential
@@ -924,13 +1047,39 @@ export function scanEnemyRandomizer({ Viewer, EC, getWad, project = {}, instance
           excluded.push({ level, entity: entity.i, name: className, reason: 'another level object links to this enemy (' + details + '); kept unchanged to protect door/turret/trigger wiring' });
           continue;
         }
-        const compatibleDonors = donorPool.filter(donor => donor.name !== className && donorFitsEnemyRegisters(donor, classRecord.ninit));
+        const enemyGeneratorGroupsBySource = new Map();
+        for (const ref of incomingRefs) {
+          if (ref.name !== 'EnemyGenerator' || !Number.isInteger(ref.enemyGeneratorGroupSize)) continue;
+          enemyGeneratorGroupsBySource.set(ref.source, {
+            index: ref.source,
+            combatMemberCount: ref.enemyGeneratorGroupSize
+          });
+        }
+        const enemyGeneratorGroups = [...enemyGeneratorGroupsBySource.values()];
+        const enemyGeneratorGroupSizes = enemyGeneratorGroups.map(group => group.combatMemberCount);
+        const sourceCompatibility = { level, wad: wadName, name: className, ninit: classRecord.ninit, enemyGeneratorGroupSizes };
+        const compatibleDonors = levelDonorPool.filter(donor => donor.name !== className && donorFitsEnemySource(donor, sourceCompatibility));
         const eligibleDonors = compatibleDonors.filter(donor => !targetUnsafeDonors.has(donor.name));
+        const fuseDonor = levelDonorPool.find(donor => donor.name === 'FightableFuseLightingRanx');
+        const fuseRestriction = fuseDonor && className !== fuseDonor.name
+          && donorFitsEnemyRegisters(fuseDonor, classRecord.ninit, className)
+          ? enemyDonorSourceRestrictionReason(fuseDonor, sourceCompatibility) : '';
+        if (fuseRestriction) {
+          const groupLabel = enemyGeneratorGroups.length
+            ? enemyGeneratorGroups.map(group => 'EnemyGenerator #' + group.index + ' combat members ' + group.combatMemberCount).join('; ')
+            : 'no verified EnemyGenerator parent';
+          spawnerDonorExclusions.push({
+            level, entity: entity.i, name: className, donor: 'FightableFuseLightingRanx',
+            groups: enemyGeneratorGroups, reason: fuseRestriction + (className === 'Kappa' ? '' : ' (' + groupLabel + ')')
+          });
+        }
         if (!eligibleDonors.length) {
           const scriptSensitive = compatibleDonors.map(donor => targetUnsafeDonors.get(donor.name)).filter(Boolean);
           const reason = scriptSensitive.length
             ? 'all register-compatible donor(s) require private class variants with literal script-name references in ' + wadName
-            : 'no different donor enemy has a compatible register layout or a verified R0-only spawn-flag layout';
+            : (fuseRestriction
+              ? fuseRestriction
+              : 'no different donor enemy has a compatible register layout or a verified R0-only spawn-flag layout');
           excluded.push({ level, entity: entity.i, name: className, reason });
           continue;
         }
@@ -942,6 +1091,8 @@ export function scanEnemyRandomizer({ Viewer, EC, getWad, project = {}, instance
           index: entity.i, name: className, ninit: classRecord.ninit,
           init, r0, spawnRegister, spawnFlag,
           registers: currentRegisters,
+          enemyGeneratorGroupSizes,
+          enemyGeneratorGroups,
           eligibleDonors,
           position: Array.isArray(entity.p) ? entity.p.slice(0, 3) : null,
           rotation: Array.isArray(entity.r) ? entity.r.slice(0, 4) : null,
@@ -961,7 +1112,7 @@ export function scanEnemyRandomizer({ Viewer, EC, getWad, project = {}, instance
     || a.level.localeCompare(b.level, undefined, { numeric: true }) || a.index - b.index);
   onProgress({ stage: 'Enemy scan complete', current: 1, total: 1, label: records.length + ' eligible enemy instances' });
   return {
-    records, excluded, errors, missingDonors: [...new Set(missingDonors)], unsafeDonors, targetVariantExclusions, donorPool, donorCounts,
+    records, excluded, errors, missingDonors: [...new Set(missingDonors)], unsafeDonors, targetVariantExclusions, spawnerDonorExclusions, levelDonorExclusions, localDonorOverrides, donorPool, donorCounts,
     selectedDonorNames: donorRoster.map(donor => donor.name), protectedCounts, classCounts, scannedLevels,
     targetVolumes: [...new Set(records.map(record => record.volume).filter(Boolean))].sort((a, b) => a.localeCompare(b, undefined, { numeric: true })),
     ready: missingDonors.length === 0 && errors.length === 0 && donorPool.length + unsafeDonors.length === donorRoster.length && donorPool.length > 0 && records.length > 0
@@ -973,7 +1124,7 @@ export function createEnemyShuffle(records, seed = '') {
   if (!pool.length) throw new Error('no eligible enemy instances were found');
   const rng = seededRandom(seed || 'i-ninja-enemy-randomizer-default');
   return pool.map(source => {
-    const choices = (source.eligibleDonors || []).filter(donor => donor.name !== source.name && donorFitsEnemyRegisters(donor, source.ninit));
+    const choices = (source.eligibleDonors || []).filter(donor => donor.name !== source.name && donorFitsEnemySource(donor, source));
     if (!choices.length) throw new Error(source.key + ' has no register-compatible replacement type');
     const donor = choices[Math.floor(rng() * choices.length)];
     const sourceSpawnRegister = Number.isInteger(source.spawnRegister) ? source.spawnRegister : enemySpawnRegister(source.name);
@@ -1037,12 +1188,16 @@ function* applyEnemyShuffleSteps(project, assignments, { getWad, EC, ensureClass
     // Keep the destination-specific scanner decision authoritative during
     // Apply as well. A stale or externally modified assignment must not
     // bypass Kappa/DragonWolf literal-name protections and reach the importer.
-    if (Array.isArray(source.eligibleDonors) && !source.eligibleDonors.some(candidate => candidate && candidate.name === donor.name)) {
-      throw new Error('replacement donor ' + donor.name + ' is not import-safe for destination ' + source.wad + '; scan and generate again');
+    if (Array.isArray(source.eligibleDonors) && !source.eligibleDonors.some(candidate => candidate
+      && candidate.name === donor.name && String(candidate.wad || '').toLowerCase() === String(donor.wad || '').toLowerCase()
+      && !!candidate.localLevelVariant === !!donor.localLevelVariant)) {
+      throw new Error('replacement donor ' + donor.name + ' from ' + donor.wad + ' is not import-safe for destination ' + source.wad + '; scan and generate again');
     }
+    const donorRestriction = enemyDonorSourceRestrictionReason(donor, source);
+    if (donorRestriction) throw new Error(source.key + ' cannot use ' + donor.name + ': ' + donorRestriction);
     if (donor.name === source.name || !Number.isInteger(source.ninit) || !Number.isInteger(donor.ninit)
-      || !donorFitsEnemyRegisters(donor, source.ninit)) {
-      throw 'replacement for ' + source.key + ' is not register-compatible';
+      || !donorFitsEnemySource(donor, source)) {
+      throw new Error('replacement for ' + source.key + ' is not register-compatible');
     }
     const sourceSpawnRegister = Number.isInteger(source.spawnRegister) ? source.spawnRegister : enemySpawnRegister(source.name);
     const sourceSpawnFlag = Number.isInteger(source.spawnFlag) ? source.spawnFlag
@@ -1102,6 +1257,17 @@ function* applyEnemyShuffleSteps(project, assignments, { getWad, EC, ensureClass
       if (reason) throw source.wad + ': could not import ' + donor.name + ' from ' + donor.wad + ': ' + reason;
       const ops = project.wads && project.wads[source.wad] && project.wads[source.wad].classes || [];
       const classPlan = ops.find(item => item && item.from && item.from.w === donor.wad && item.from.name === donor.name);
+      // Enemy replacements must retain their complete model-part records.
+      // Geometry/material-only part matching can splice a part from a different
+      // rig into split_Rax (e.g. the Ranx sword/body assembly), causing detached
+      // bones or crashes when the actor is split. copyGraph will still reuse
+      // compatible immutable meshes, materials and textures.
+      if (classPlan) {
+        const force = new Set(Array.isArray(classPlan.forceCopyTypes) ? classPlan.forceCopyTypes : []);
+        force.add(0x21);
+        force.add(0x22);
+        classPlan.forceCopyTypes = [...force];
+      }
       const variant = classPlan && (classPlan.variants || []).find(item => item.name === donor.name);
       targetAlias.set(key, variant && variant.alias || donor.name);
       importedCount++;
@@ -1132,6 +1298,9 @@ function* applyEnemyShuffleSteps(project, assignments, { getWad, EC, ensureClass
       }
       if (R0_ONLY_ENEMY_DONORS.has(donor.name)) mod.regs['0'] = postSwapRegs['0'];
       if (donor.name === 'RanxBlocker') mod.regs['3'] = postSwapRegs['3'];
+      // Ordinary Ranx has no R3. Remove a prior RanxBlocker model-variant
+      // override when its four-register instance is safely shrunk to Ranx.
+      if (donor.name === 'Ranx' && source.name === 'RanxBlocker') delete mod.regs['3'];
       writtenCount++;
       if (writtenCount % 60 === 0 || writtenCount === list.length) {
         yield { stage: 'Applying enemy replacements', current: writtenCount, total: list.length, label: source.level + ' · #' + source.index };
@@ -1448,7 +1617,7 @@ export function installMissionRandomizer({ Viewer, EC, getProject, getWad, summa
       <div style="margin-top:12px;color:#899;font-size:11px;line-height:1.45">Objective transfer copies R3/R4/R6/R7 from the donor door slot's paired Sensei_MissionSelect. The source slot's belt locks R5/R8 are not changed. For high-score objectives, the five-language R9 label is refreshed too. New destinations are guaranteed to differ from each source door's current destination. Changes are project edits only; save the project and use Build patched .vol to apply them to game archives.</div>
       <hr style="border:0;border-top:1px solid #344;margin:22px 0 16px">
       <h2 style="margin:0 0 6px">Enemy randomizer</h2>
-      <p style="color:#9aa;margin:4px 0 10px">Uses the 11 enemy classes instantiated in <b>70-09.LCS</b> and <b>70-10.LCS</b> as donors. Those two arena levels are read-only and never randomized. Every other currently loaded LCS level is scanned. Mine_LayerRax_Patrol, CopterRanx, Ranx/Rax Captains and Kappa Captains are protected. Normal Kappa remains a replacement donor only where the destination has no conflicting Kappa/KappaHead class, because KappaHand scripts look up those names literally; it remains a valid target for other donors. The spawner flag follows its class-specific register: R0 for normal enemies, R3 for Rocket_Rax. The one-register <b>StrikeForceBallRanx</b>, <b>GuardDog</b> and <b>SpikeyBagaman</b> donors can replace longer-register enemies; their R0 spawner flag is explicitly preserved and unused source-only trailing registers are discarded. Other replacements must have at least as many init registers as the original enemy. In <b>10-01.LCS</b>, only Ranx linked from the EnemyGenerator are randomized; Ranx spawned by breakable platforms are excluded. Position, rotation, waypoint pointer and trigger-zone shape are retained. When a replacement is <b>RanxBlocker</b>, its R3 model-variant offset is assigned a seeded value from 0–2 after the class swap. The donor script adds R3 to <code>Save_GetVar(23)</code> before clamping to one of five model variants; R3 is not a direct colour number. Instances with level-instance link registers are left untouched.</p>
+      <p style="color:#9aa;margin:4px 0 10px">Uses the 11 enemy classes instantiated in <b>70-09.LCS</b> and <b>70-10.LCS</b> as donors. Those two arena levels are read-only and never randomized. Every other currently loaded LCS level is scanned. Mine_LayerRax_Patrol, CopterRanx, Ranx/Rax Captains and Kappa Captains are protected. Normal Kappa remains a replacement donor only where the destination has no conflicting Kappa/KappaHead class, because KappaHand scripts look up those names literally; it remains a valid target for other donors. The spawner flag follows its class-specific register: R0 for normal enemies, R3 for Rocket_Rax. The one-register <b>StrikeForceBallRanx</b>, <b>GuardDog</b> and <b>SpikeyBagaman</b> donors can replace longer-register enemies; their R0 spawner flag is explicitly preserved and unused source-only trailing registers are discarded. Normal Ranx can also replace RanxBlocker: its class-specific R3 model-variant offset is safely dropped when the instance shrinks from four registers to three. Other replacements must have at least as many init registers as the original enemy. FightableFuseLightingRanx is only offered for EnemyGenerator groups with at least two linked spawn members; it is withheld from single-enemy or ungrouped spawners. In <b>10-01.LCS</b>, only Ranx linked from the EnemyGenerator are randomized; Ranx spawned by breakable platforms are excluded. Position, rotation, waypoint pointer and trigger-zone shape are retained. When a replacement is <b>RanxBlocker</b>, its R3 model-variant offset is assigned a seeded value from 0–2 after the class swap. The donor script adds R3 to <code>Save_GetVar(23)</code> before clamping to one of five model variants; R3 is not a direct colour number. Instances with level-instance link registers are left untouched.</p>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0">
         <button id="er_scan">Scan enemies</button>
         <label>Seed <input id="er_seed" type="text" maxlength="80" placeholder="optional seed" style="width:150px;background:#101419;color:#ddd;border:1px solid #444"></label>
@@ -1525,6 +1694,9 @@ export function installMissionRandomizer({ Viewer, EC, getProject, getWad, summa
     for (const item of enemyScanResult.excluded || []) lines.push(item.level + ' #' + item.entity + ' ' + item.name + ': ' + item.reason);
     for (const error of enemyScanResult.errors || []) lines.push('scan error: ' + error);
     for (const donor of enemyScanResult.unsafeDonors || []) lines.push('unsafe donor omitted: ' + donor.name + ' from ' + donor.wad + ' (' + donor.reason + (donor.owners && donor.owners.length ? '; referenced by ' + donor.owners.join(', ') : '') + ')');
+    for (const item of enemyScanResult.spawnerDonorExclusions || []) lines.push(item.level + ' #' + item.entity + ' ' + item.name + ': ' + item.donor + ' donor withheld (' + item.reason + ')');
+    for (const item of enemyScanResult.levelDonorExclusions || []) lines.push(item.level + ': ' + item.donor + ' donor withheld for this destination (' + item.reason + ')');
+    for (const item of enemyScanResult.localDonorOverrides || []) lines.push(item.level + ': using native ' + item.donor + ' donor from ' + item.wad + ' instead of ' + item.sourceWad + ' (' + item.reason + ')');
     for (const wad of enemyScanResult.missingDonors || []) lines.push('missing donor level: ' + wad);
     node.textContent = lines.length ? lines.join('\n') : 'No protected or skipped enemy instances.';
   };
@@ -1743,8 +1915,14 @@ export function installMissionRandomizer({ Viewer, EC, getProject, getWad, summa
         targetUnsafeGroups.set(exclusion.donor, group);
       }
       const targetUnsafeSummary = [...targetUnsafeGroups].map(([donor, group]) => donor + ' (' + group.variants.join(', ') + ') in ' + group.levels.join(', ')).join('; ');
+      const fuseSpawnerExclusionCount = (enemyScanResult.spawnerDonorExclusions || []).length;
+      const levelDonorExclusionCount = (enemyScanResult.levelDonorExclusions || []).length;
+      const localDonorOverrideCount = (enemyScanResult.localDonorOverrides || []).length;
       const selectedDonorNames = enemyScanResult.selectedDonorNames || donorRoster.map(donor => donor.name);
-      const statusText = missing + 'Scanned ' + enemyScanResult.scannedLevels + ' non-arena LCS level(s). Target volumes with eligible enemies: ' + (enemyScanResult.targetVolumes.join(', ') || 'none') + '. Found ' + enemyScanResult.records.length + ' eligible enemy instance(s). Protected enemies seen: ' + protectedCount + '. Verified selected replacement types: ' + enemyScanResult.donorPool.length + '/' + selectedDonorNames.length + (unsafeCount ? ' (' + unsafeCount + ' donor(s) omitted during source validation).' : ' verified.') + ' Selected: ' + selectedDonorNames.join(', ') + '.' + (targetUnsafeCount ? ' Destination-specific donor exclusions: ' + targetUnsafeSummary + '.' : '');
+      const statusText = missing + 'Scanned ' + enemyScanResult.scannedLevels + ' non-arena LCS level(s). Target volumes with eligible enemies: ' + (enemyScanResult.targetVolumes.join(', ') || 'none') + '. Found ' + enemyScanResult.records.length + ' eligible enemy instance(s). Protected enemies seen: ' + protectedCount + '. Verified selected replacement types: ' + enemyScanResult.donorPool.length + '/' + selectedDonorNames.length + (unsafeCount ? ' (' + unsafeCount + ' donor(s) omitted during source validation).' : ' verified.') + ' Selected: ' + selectedDonorNames.join(', ') + '.' + (targetUnsafeCount ? ' Destination-specific script-variant exclusions: ' + targetUnsafeSummary + '.' : '')
+        + (fuseSpawnerExclusionCount ? ' FightableFuseLightingRanx withheld from ' + fuseSpawnerExclusionCount + ' incompatible source instance(s), including Kappa.' : '')
+        + (levelDonorExclusionCount ? ' ' + levelDonorExclusionCount + ' destination-specific donor restriction(s).' : '')
+        + (localDonorOverrideCount ? ' Using ' + localDonorOverrideCount + ' destination-native donor variant(s).' : '');
       const requiredAvls = [...new Set(['70.vol', ...enemyScanResult.targetVolumes])];
       const missingAvls = requiredAvls.filter(volume => !avlOk(volume)).map(volume => volume.replace(/\.vol$/i, '.avl'));
       const audioNote = missingAvls.length ? '\nFor full sound-dependent class imports, load the paired audio archive(s): ' + missingAvls.join(', ') + '. Missing audio archives cause Apply to stop and roll back the whole batch.' : '';
@@ -1773,7 +1951,7 @@ export function installMissionRandomizer({ Viewer, EC, getProject, getWad, summa
       enemyAssignments = createEnemyShuffle(enemyScanResult.records, seed);
       renderEnemyPreview();
       Viewer.$('er_apply').disabled = false;
-      enemyStatus('Generated ' + enemyAssignments.length + ' enemy replacement(s) with seed "' + seed + '". Review the mapping and instance list before applying. Rocket_Rax uses the source spawn flag in R3; RanxBlocker R3 is assigned a retail-range 0–2 model-variant offset after the swap. Other registers, transforms, paths and trigger zones remain attached to each original instance.');
+      enemyStatus('Generated ' + enemyAssignments.length + ' enemy replacement(s) with seed "' + seed + '". Review the mapping and instance list before applying. FightableFuseLightingRanx is restricted to multi-member EnemyGenerator groups. Ranx may replace RanxBlocker by dropping its class-specific R3 offset; Rocket_Rax uses the source spawn flag in R3; RanxBlocker receives a retail-range 0–2 model-variant offset when used as a replacement. Other compatible registers, transforms, paths and trigger zones remain attached to each original instance.');
       return enemyAssignments;
     } catch (error) { enemyStatus('Could not generate enemy replacements: ' + (error && error.message || error)); return null; }
   }
@@ -1808,7 +1986,7 @@ export function installMissionRandomizer({ Viewer, EC, getProject, getWad, summa
       Viewer.$('er_generate').disabled = true;
       Viewer.$('er_apply').disabled = true;
       Viewer.$('er_undo').disabled = false;
-      enemyStatus('Applied ' + batch.applied + ' enemy class replacement(s) across ' + batch.levels + ' level(s). Each target keeps its class-specific spawn flag (normal enemies R0; Rocket_Rax R3), other existing registers except the explicit post-swap R3 rules, transform, path and trigger shape. RanxBlocker R3 is set to its seeded 0–2 model-variant offset after the class swap. The 10-01 breakable-platform Ranx are excluded, while EnemyGenerator-linked Ranx remain eligible. The 70-09/70-10 donor arenas were not modified. Save the project, then Build patched .vol to write the edits into archive copies.');
+      enemyStatus('Applied ' + batch.applied + ' enemy class replacement(s) across ' + batch.levels + ' level(s). Each target keeps its class-specific spawn flag (normal enemies R0; Rocket_Rax R3), other existing registers except the explicit post-swap R3 rules, transform, path and trigger shape. RanxBlocker R3 is set to its seeded 0–2 model-variant offset after the class swap. FightableFuseLightingRanx is never assigned to single-member or ungrouped EnemyGenerator spawners. The 10-01 breakable-platform Ranx are excluded, while EnemyGenerator-linked Ranx remain eligible. The 70-09/70-10 donor arenas were not modified. Save the project, then Build patched .vol to write the edits into archive copies.');
       return batch;
     } catch (error) {
       if (error?.cancelled) {
